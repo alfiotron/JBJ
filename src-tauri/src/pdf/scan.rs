@@ -3,6 +3,7 @@
 //! Port of the Java `PrintImageLocations` + `ImageProperties` + the bucket split in
 //! `ProcessPDF.doInBackground`. Nothing is written here.
 
+use super::color::{self, Fill};
 use super::colorspace::{self, ColorSpaceInfo};
 use super::geom::{Affine, Rect};
 use crate::settings::Settings;
@@ -175,6 +176,8 @@ pub struct FormInvocation {
     pub depth: usize,
     /// Effective parent `/Resources` when this Form has no `/Resources` of its own.
     pub inherited_resources: Option<Dictionary>,
+    /// Non-stroking fill in force at the `Do` (inherited by the form's stream).
+    pub entry_fill: Fill,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -510,21 +513,28 @@ impl<'a> PageWalker<'a> {
             }
         }
         let content = doc.get_page_content(self.page_id);
-        if !self.walk(&content, resources.as_ref(), Affine::IDENTITY) {
+        if !self.walk(&content, resources.as_ref(), Affine::IDENTITY, Fill::default()) {
             self.out.unreadable_pages.push(self.page);
         }
         self.owners.clear();
     }
 
-    /// Interprets q / Q / cm / Do; returns false if the stream could not be decoded.
-    fn walk(&mut self, content: &[u8], resources: Option<&Dictionary>, start: Affine) -> bool {
+    /// Interprets q / Q / cm / Do and the fill colour; returns false if the stream could not
+    /// be decoded.
+    fn walk(&mut self, content: &[u8], resources: Option<&Dictionary>, start: Affine, start_fill: Fill) -> bool {
         let Ok(ops) = Content::decode(content) else { return false };
         let mut ctm = start;
-        let mut saved: Vec<Affine> = Vec::new();
+        let mut fill = start_fill;
+        let mut saved: Vec<(Affine, Fill)> = Vec::new();
         for op in &ops.operations {
             match op.operator.as_str() {
-                "q" => saved.push(ctm),
-                "Q" => ctm = saved.pop().unwrap_or(ctm),
+                "q" => saved.push((ctm, fill.clone())),
+                "Q" => {
+                    if let Some((c, f)) = saved.pop() {
+                        ctm = c;
+                        fill = f;
+                    }
+                }
                 "cm" => {
                     let v: Vec<f64> = op.operands.iter().filter_map(num).collect();
                     if v.len() == 6 {
@@ -533,16 +543,16 @@ impl<'a> PageWalker<'a> {
                 }
                 "Do" => {
                     if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
-                        self.draw(name, resources, ctm);
+                        self.draw(name, resources, ctm, &fill);
                     }
                 }
-                _ => {}
+                o => color::track(&mut fill, o, &op.operands, &|n| color::space_of(self.doc, n, resources)),
             }
         }
         true
     }
 
-    fn draw(&mut self, name: &[u8], resources: Option<&Dictionary>, ctm: Affine) {
+    fn draw(&mut self, name: &[u8], resources: Option<&Dictionary>, ctm: Affine, fill: &Fill) {
         let doc = self.doc;
         let Some(res) = resources else { return };
         let Some(xobjects) = res.get(b"XObject").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
@@ -604,6 +614,7 @@ impl<'a> PageWalker<'a> {
                     occurrence_in_parent: occurrence,
                     depth,
                     inherited_resources,
+                    entry_fill: fill.clone(),
                 });
             }
             self.owners.push(Owner { id, kind, key, name: local, incremental, accumulated });
@@ -620,7 +631,7 @@ impl<'a> PageWalker<'a> {
             if let Some(i) = id {
                 self.form_ids.push(i);
             }
-            self.walk(&content, Some(own_res.as_ref().unwrap_or(res)), ctm.concat(form_matrix));
+            self.walk(&content, Some(own_res.as_ref().unwrap_or(res)), ctm.concat(form_matrix), fill.clone());
             if id.is_some() {
                 self.form_ids.pop();
             }

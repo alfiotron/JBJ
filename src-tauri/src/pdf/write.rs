@@ -13,7 +13,7 @@
 use super::color::{self, Fill, FillChange};
 use super::geom::Affine;
 use crate::imaging::tiff::Bitmap;
-use lopdf::content::{Content, Operation};
+use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -41,16 +41,7 @@ fn flate_level(data: &[u8], level: flate2::Compression) -> Vec<u8> {
 
 /// CCITT Group 4 of the samples (BlackIs1 false: a 0 sample is coded "black").
 fn ccitt_g4(bm: &Bitmap) -> Vec<u8> {
-    let bpr = Bitmap::bytes_per_row(bm.width);
-    let mut enc = fax::encoder::Encoder::new(fax::VecWriter::with_capacity(bm.data.len() / 8));
-    for y in 0..bm.height as usize {
-        let row = &bm.data[y * bpr..(y + 1) * bpr];
-        let pels = (0..bm.width as usize).map(|x| {
-            if (row[x >> 3] >> (7 - (x & 7))) & 1 == 0 { fax::Color::Black } else { fax::Color::White }
-        });
-        enc.encode_line(pels, bm.width).expect("in-memory CCITT");
-    }
-    enc.finish().expect("in-memory CCITT").finish()
+    crate::imaging::g4::encode(bm)
 }
 
 /// The resized samples as a new image XObject that keeps the original's color space,
@@ -144,10 +135,6 @@ pub struct Edit {
     pub kind: EditKind,
 }
 
-fn real(v: f64) -> Object {
-    Object::Real(v as f32)
-}
-
 /// Stencil fills actually rewritten in a content stream (`color::fill_ops` returned `Some`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RewriteStats {
@@ -167,12 +154,43 @@ impl RewriteStats {
 /// Applies the edits to a content stream; every edit must find its `Do` (else the PDF would
 /// keep a reference to a removed resource), so a missing one is an error.
 pub fn rewrite_content(content: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String> {
-    rewrite_content_counted(content, edits).map(|(bytes, _)| bytes)
+    rewrite_content_counted(content, edits, &Fill::default(), &color::builtin_space).map(|(bytes, _)| bytes)
 }
 
 /// Like `rewrite_content`, also returning how many stencil fills were actually rewritten.
-pub fn rewrite_content_counted(content: &[u8], edits: &[Edit]) -> Result<(Vec<u8>, RewriteStats), String> {
-    let ops = Content::decode(content).map_err(|e| format!("content stream: {e}"))?;
+///
+/// Only the edited `/Name Do` pairs change: every other byte of the stream is copied as it
+/// was (numbers, strings, inline images, comments). `initial_fill` is the fill in force when
+/// the stream starts: the caller's fill for a Form XObject, the PDF default for a page;
+/// `space_of` resolves the colour spaces named by `cs`.
+///
+/// The `Do` draws found here must be exactly those lopdf reads (the scan counts occurrences
+/// with lopdf): if the two readings differ the stream is not rewritten (error, fail-fast).
+pub fn rewrite_content_counted(
+    content: &[u8],
+    edits: &[Edit],
+    initial_fill: &Fill,
+    space_of: &dyn Fn(&[u8]) -> color::Space,
+) -> Result<(Vec<u8>, RewriteStats), String> {
+    let ops = super::content::ops(content).map_err(|e| format!("content stream: {e}"))?;
+    let lopdf_ops = Content::decode(content).map_err(|e| format!("content stream: {e}"))?;
+    let do_name = |o: &super::content::Op| -> Option<Vec<u8>> {
+        match o.operands.last() {
+            Some(super::content::Tok::Name(n)) => Some(n.clone()),
+            _ => None,
+        }
+    };
+    let ours: Vec<Vec<u8>> = ops.iter().filter(|o| o.operator == b"Do").filter_map(do_name).collect();
+    let theirs: Vec<Vec<u8>> = lopdf_ops
+        .operations
+        .iter()
+        .filter(|o| o.operator == "Do")
+        .filter_map(|o| o.operands.first().and_then(|x| x.as_name().ok()).map(<[u8]>::to_vec))
+        .collect();
+    if ours != theirs {
+        return Err(format!("content stream read in two different ways ({} / {} image draws): not rewritten", ours.len(), theirs.len()));
+    }
+
     let mut by_key: HashMap<(String, u32), &Edit> = HashMap::new();
     for e in edits {
         by_key.insert((e.name.clone(), e.occurrence), e);
@@ -180,70 +198,84 @@ pub fn rewrite_content_counted(content: &[u8], edits: &[Edit]) -> Result<(Vec<u8
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut applied = 0usize;
     let mut stats = RewriteStats::default();
-    let mut out: Vec<Operation> = Vec::with_capacity(ops.operations.len() + edits.len() * 4);
+    let mut out: Vec<u8> = Vec::with_capacity(content.len() + edits.len() * 64);
+    let mut cursor = 0usize;
     // non-stroking fill in force, with the q/Q stack (Java findEffectiveFillAtDo)
-    let mut fill = Fill::default();
+    let mut fill = initial_fill.clone();
     let mut fill_stack: Vec<Fill> = Vec::new();
-    for op in ops.operations {
-        match op.operator.as_str() {
+    for op in &ops {
+        let operator = String::from_utf8_lossy(&op.operator);
+        match operator.as_ref() {
             "q" => fill_stack.push(fill.clone()),
             "Q" => fill = fill_stack.pop().unwrap_or_else(|| fill.clone()),
-            o => color::track(&mut fill, o, &op.operands),
-        }
-        if op.operator == "Do" {
-            if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
-                let name = String::from_utf8_lossy(name).into_owned();
-                let occ = seen.entry(name.clone()).or_insert(0);
-                let key = (name, *occ);
-                *occ += 1;
-                if let Some(edit) = by_key.get(&key) {
-                    applied += 1;
-                    match &edit.kind {
-                        EditKind::Remove => {}
-                        EditKind::Fill(change) => match color::fill_ops(&fill, *change) {
-                            Some(fill_ops) => {
-                                stats.count_fill(*change);
-                                out.push(Operation::new("q", vec![]));
-                                out.extend(fill_ops);
-                                out.push(op);
-                                out.push(Operation::new("Q", vec![]));
-                            }
-                            None => out.push(op),
-                        },
-                        EditKind::SwapName { new_name } => {
-                            out.push(Operation::new("Do", vec![Object::Name(new_name.as_bytes().to_vec())]));
-                        }
-                        EditKind::Replace { new_name, local, under, black_fill, fill: fill_change } => {
-                            let m = local.to_array();
-                            out.push(Operation::new("q", vec![]));
-                            if let Some(u) = under {
-                                out.push(Operation::new("Do", vec![Object::Name(u.as_bytes().to_vec())]));
-                            }
-                            out.push(Operation::new("cm", m.iter().map(|&v| real(v)).collect()));
-                            if *black_fill {
-                                out.push(Operation::new("g", vec![Object::Integer(0)]));
-                            }
-                            if let Some(ch) = fill_change {
-                                if let Some(fill_ops) = color::fill_ops(&fill, *ch) {
-                                    stats.count_fill(*ch);
-                                    out.extend(fill_ops);
-                                }
-                            }
-                            out.push(Operation::new("Do", vec![Object::Name(new_name.as_bytes().to_vec())]));
-                            out.push(Operation::new("Q", vec![]));
-                        }
-                    }
-                    continue;
-                }
+            "g" | "rg" | "k" | "cs" | "sc" | "scn" => {
+                let operands: Vec<Object> = op
+                    .operands
+                    .iter()
+                    .map(|t| match t {
+                        super::content::Tok::Num(n) => Object::Real(*n as f32),
+                        super::content::Tok::Name(n) => Object::Name(n.clone()),
+                        _ => Object::Null,
+                    })
+                    .collect();
+                color::track(&mut fill, &operator, &operands, space_of);
             }
+            _ => {}
         }
-        out.push(op);
+        if op.operator != b"Do" {
+            continue;
+        }
+        let (Some(raw_name), Some(&name_start)) = (do_name(op), op.operand_starts.last()) else { continue };
+        let name = String::from_utf8_lossy(&raw_name).into_owned();
+        let occ = seen.entry(name.clone()).or_insert(0);
+        let key = (name, *occ);
+        *occ += 1;
+        let Some(edit) = by_key.get(&key) else { continue };
+        applied += 1;
+        let original = &content[name_start..op.end];
+        let replacement: Option<String> = match &edit.kind {
+            EditKind::Remove => Some(String::new()),
+            EditKind::Fill(change) => color::fill_ops(&fill, *change).map(|fill_ops| {
+                stats.count_fill(*change);
+                let set: Vec<String> = fill_ops.iter().map(super::content::op_text).collect();
+                format!("q {} {} Q", set.join(" "), String::from_utf8_lossy(original))
+            }),
+            EditKind::SwapName { new_name } => Some(format!("/{new_name} Do")),
+            EditKind::Replace { new_name, local, under, black_fill, fill: fill_change } => {
+                let mut parts: Vec<String> = vec!["q".into()];
+                if let Some(u) = under {
+                    parts.push(format!("/{u} Do"));
+                }
+                let m: Vec<String> = local.to_array().iter().map(|&v| super::content::fmt_num(v)).collect();
+                parts.push(format!("{} cm", m.join(" ")));
+                if *black_fill {
+                    parts.push("0 g".into());
+                }
+                if let Some(ch) = fill_change {
+                    if let Some(fill_ops) = color::fill_ops(&fill, *ch) {
+                        stats.count_fill(*ch);
+                        parts.extend(fill_ops.iter().map(super::content::op_text));
+                    }
+                }
+                parts.push(format!("/{new_name} Do"));
+                parts.push("Q".into());
+                Some(parts.join(" "))
+            }
+        };
+        if let Some(text) = replacement {
+            out.extend_from_slice(&content[cursor..name_start]);
+            // white space on both sides: the neighbours may be operators or numbers
+            out.push(b' ');
+            out.extend_from_slice(text.as_bytes());
+            out.push(b' ');
+            cursor = op.end;
+        }
     }
     if applied != edits.len() {
         return Err(format!("{} of {} image draws not found in the content stream", edits.len() - applied, edits.len()));
     }
-    let bytes = Content { operations: out }.encode().map_err(|e| format!("encode content: {e}"))?;
-    Ok((bytes, stats))
+    out.extend_from_slice(&content[cursor..]);
+    Ok((out, stats))
 }
 
 /// Names still drawn by a content stream.
@@ -324,6 +356,8 @@ pub struct OwnerChanges {
     pub edits: Vec<Edit>,
     /// Resources to use if the owner (a form) has none of its own.
     pub fallback_resources: Option<Dictionary>,
+    /// Fill in force when the owner's stream starts (a form inherits its caller's).
+    pub initial_fill: Fill,
 }
 
 /// A rewritten content stream, Flate-compressed (highest level: content streams are small
@@ -982,11 +1016,14 @@ pub fn apply_owner_cached(doc: &mut Document, ch: OwnerChanges, cache: &mut Draw
 /// Like `apply_owner_cached`, also returning the actual stencil fill rewrite counts.
 pub fn apply_owner_stats(doc: &mut Document, ch: OwnerChanges, cache: &mut DrawCache) -> Result<(Vec<ObjectId>, RewriteStats), String> {
     let content = owner_content(doc, ch.owner)?;
-    let (new_content, stats) = rewrite_content_counted(&content, &ch.edits)?;
+    let mut res = resolved_resources(doc, ch.owner, ch.fallback_resources.as_ref());
+    let (new_content, stats) = {
+        let (doc_ref, res_ref) = (&*doc, &res);
+        rewrite_content_counted(&content, &ch.edits, &ch.initial_fill, &|n| color::space_of(doc_ref, n, Some(res_ref)))?
+    };
     let decoded = Content::decode(&new_content).map_err(|e| format!("content stream: {e}"))?;
     let still_drawn = do_names(&decoded);
 
-    let mut res = resolved_resources(doc, ch.owner, ch.fallback_resources.as_ref());
     let mut xo = res.get(b"XObject").ok().and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
     let touched: Vec<ObjectId> = ch
         .edits
@@ -1066,7 +1103,9 @@ mod tests {
         assert!(out.contains("/Im1 Do"), "{out}"); // first occurrence untouched
         assert!(out.contains("/JBJ_Im1_1 Do"));
         assert!(!out.contains("/Im2 Do"));
-        assert!(out.contains("2.0 0.0 0.0 3.0 4.0 5.0 cm"), "{out}");
+        assert!(out.contains("2 0 0 3 4 5 cm"), "{out}");
+        // everything else is byte-for-byte the original
+        assert!(out.starts_with("q 10 0 0 10 0 0 cm /Im1 Do Q q "), "{out}");
         assert_eq!(drawn_names(out.as_bytes()), ["Im1".to_string(), "JBJ_Im1_1".to_string()].into_iter().collect());
     }
 
@@ -1081,7 +1120,7 @@ mod tests {
         let out = String::from_utf8(rewrite_content(&content, &edits).unwrap()).unwrap();
         let compact = out.split_whitespace().collect::<Vec<_>>().join(" ");
         // black CMYK → DeviceGray black, only around the first draw; the setter itself is untouched
-        assert!(compact.contains("0 0 0 1 k q 0.0 g /Mk Do Q"), "{compact}");
+        assert!(compact.contains("0 0 0 1 k q 0 g /Mk Do Q"), "{compact}");
         // red fill: left alone
         assert!(compact.contains("1 0 0 rg /Mk Do Q"), "{compact}");
         // after Q: default black → recolor keeps DeviceGray at 30 %
@@ -1110,7 +1149,7 @@ mod tests {
                 )
                 .with_compression(false),
             );
-            let ch = OwnerChanges { owner: OwnerRef::Form(form), new_xobjects: vec![], new_xobject_refs: vec![], edits: vec![Edit { name: "Im0".into(), occurrence: 0, kind: EditKind::Remove }], fallback_resources: None };
+            let ch = OwnerChanges { owner: OwnerRef::Form(form), new_xobjects: vec![], new_xobject_refs: vec![], edits: vec![Edit { name: "Im0".into(), occurrence: 0, kind: EditKind::Remove }], fallback_resources: None, initial_fill: Fill::default() };
             apply_owner(&mut doc, ch).unwrap();
             let s = doc.get_object(form).unwrap().as_stream().unwrap();
             assert!(s.dict.get(b"DecodeParms").is_err(), "stale DecodeParms");
@@ -1199,7 +1238,7 @@ mod tests {
         }];
         let out = String::from_utf8(rewrite_content(&content, &edits).unwrap()).unwrap();
         let compact = out.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(compact.contains("q 0 72 -72 0 100 100 cm q /JBJ_Im0_1_gray Do 0.0 -1.0 1.0 0.0 0.0 1.0 cm 0 g /JBJ_Im0_1 Do Q Q"), "{compact}");
+        assert!(compact.contains("q 0 72 -72 0 100 100 cm q /JBJ_Im0_1_gray Do 0 -1 1 0 0 1 cm 0 g /JBJ_Im0_1 Do Q Q"), "{compact}");
     }
 
     #[test]

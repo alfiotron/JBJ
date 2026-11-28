@@ -2207,3 +2207,109 @@ fn colored_stencil_mask_is_not_counted_as_recolored_or_device_gray() {
         );
     }
 }
+
+fn checker_bits(w: usize, h: usize) -> Vec<u8> {
+    let row = w.div_ceil(8);
+    let mut d = vec![0xFFu8; row * h];
+    for y in 0..h {
+        for x in 0..w {
+            if (x / 6 + y / 6) % 2 == 0 {
+                d[y * row + x / 8] &= !(0x80 >> (x % 8));
+            }
+        }
+    }
+    d
+}
+
+fn one_page(doc: &mut Document, content: &[u8], resources: Dictionary) {
+    let pages = doc.new_object_id();
+    let c = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+    let p = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => c,
+        "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        "Resources" => resources,
+    });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p.into()], "Count" => 1 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+}
+
+/// Only the replaced `Do` changes: a filtered inline image (which lopdf cannot parse and used
+/// to drop) and the exact numbers of the page text stay byte-for-byte as they were.
+#[test]
+fn inline_image_and_page_text_survive_the_rewrite() {
+    let input = tmp("inline_in.pdf");
+    let output = tmp("Processed_inline_in.pdf");
+    let mut doc = Document::with_version("1.6");
+    let im = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 600, "Height" => 600, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray" },
+        checker_bits(600, 600),
+    ));
+    let before = b"BT 12345.678901 200.123456 Td (a) Tj ET\nq 8 0 0 8 20 20 cm BI /W 4 /H 4 /BPC 1 /IM true /F /AHx ID 00FF00FF> EI Q\n";
+    let mut content = before.to_vec();
+    content.extend_from_slice(b"q 36 0 0 36 50 50 cm /Im0 Do Q\n% end");
+    one_page(&mut doc, &content, dictionary! { "XObject" => dictionary! { "Im0" => im } });
+    doc.save(&input).unwrap();
+
+    let s = settings(false);
+    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    assert_eq!(sum.resampled, 1, "{sum:?}");
+    let out = Document::load(&output).unwrap();
+    let page_id = *out.get_pages().get(&1).unwrap();
+    let text = out.get_page_content(page_id);
+    assert!(text.starts_with(before), "{}", String::from_utf8_lossy(&text));
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("q 36 0 0 36 50 50 cm  q ") && text.contains(" Do Q  Q\n% end"), "{text}");
+    assert!(!text.contains("/Im0 Do"), "{text}");
+}
+
+/// A stencil inside a form takes the fill of whoever draws the form: drawn once with the
+/// default black and once with a spot colour, only the black draw gets the K value, and the
+/// two draws end up in two different forms.
+#[test]
+fn stencil_in_form_keeps_callers_spot_colour() {
+    let input = tmp("spot_form_in.pdf");
+    let output = tmp("Processed_spot_form_in.pdf");
+    let mut doc = Document::with_version("1.6");
+    let mk = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 600, "Height" => 600, "ImageMask" => true },
+        checker_bits(600, 600),
+    ));
+    let form = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 36.into(), 36.into()],
+                      "Resources" => dictionary! { "XObject" => dictionary! { "Mk" => mk } } },
+        b"q 36 0 0 36 0 0 cm /Mk Do Q".to_vec(),
+    ));
+    let tint = doc.add_object(dictionary! {
+        "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
+        "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()], "C1" => vec![0.into(), 1.into(), 1.into(), 0.into()],
+    });
+    let spot = Object::Array(vec![Object::Name(b"Separation".to_vec()), Object::Name(b"PANTONE 185 C".to_vec()), Object::Name(b"DeviceCMYK".to_vec()), tint.into()]);
+    one_page(
+        &mut doc,
+        b"q 1 0 0 1 40 40 cm /Fm Do Q q /CS0 cs 1 scn 1 0 0 1 150 40 cm /Fm Do Q",
+        dictionary! { "XObject" => dictionary! { "Fm" => form }, "ColorSpace" => dictionary! { "CS0" => spot } },
+    );
+    doc.save(&input).unwrap();
+
+    let mut s = settings(false);
+    s.rewrite_black = true;
+    s.mask_black_level = 0.7;
+    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    assert_eq!((sum.resampled, sum.shared, sum.recolored), (2, 0, 1), "{sum:?}");
+
+    let out = Document::load(&output).unwrap();
+    let forms: Vec<String> = out
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .filter(|st| st.dict.get(b"Subtype").ok().and_then(|x| x.as_name().ok()) == Some(b"Form"))
+        .map(|st| String::from_utf8_lossy(&st.decompressed_content().unwrap_or_else(|_| st.content.clone())).into_owned())
+        .collect();
+    assert_eq!(forms.len(), 2, "{forms:?}");
+    assert_eq!(forms.iter().filter(|f| f.contains("0.3 g")).count(), 1, "{forms:?}");
+    assert!(forms.iter().all(|f| f.contains("/JBJ_Mk_")), "{forms:?}");
+    let page_id = *out.get_pages().get(&1).unwrap();
+    let page = String::from_utf8_lossy(&out.get_page_content(page_id)).into_owned();
+    assert!(page.contains("/CS0 cs 1 scn"), "spot setter untouched: {page}");
+}

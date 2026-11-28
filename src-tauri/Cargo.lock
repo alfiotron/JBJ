@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "jbj"
-version = "0.2.15"
+version = "0.2.18"
 dependencies = [
  "fax",
  "flate2",

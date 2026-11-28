@@ -103,10 +103,31 @@ pub fn recolor_indexed_black_with_resources(
     true
 }
 
-/// The non-stroking fill in force (Java `FillState`): operator and its numeric operands.
+/// Colour space of the non-stroking fill, as far as "is it black?" needs to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Space {
+    /// PDF default, `g`, or `/DeviceGray cs`.
+    #[default]
+    DeviceGray,
+    DeviceRGB,
+    DeviceCMYK,
+    /// ICCBased with 1 component, CalGray.
+    Gray,
+    /// ICCBased with 3 components, CalRGB.
+    Rgb,
+    /// ICCBased with 4 components.
+    Cmyk,
+    /// Separation whose colorant is `Black`.
+    SepBlack,
+    /// Separation (spot), DeviceN, Indexed, Lab, Pattern, unknown: never treated as black.
+    Other,
+}
+
+/// The non-stroking fill in force: colour space, last operator and its numeric operands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fill {
-    /// None: no setter seen in this stream (PDF default: DeviceGray black).
+    pub space: Space,
+    /// None: nothing set yet (PDF default: DeviceGray black).
     pub op: Option<String>,
     pub values: Vec<f64>,
 }
@@ -114,14 +135,14 @@ pub struct Fill {
 impl Fill {
     pub fn is_black(&self) -> bool {
         let v = &self.values;
-        match (self.op.as_deref(), v.len()) {
-            (None, _) => true,
-            (Some("g"), 1) => v[0] <= 0.05,
-            (Some("rg"), 3) => v.iter().all(|&x| x <= 0.05),
-            (Some("k"), 4) => v[0] <= 0.05 && v[1] <= 0.05 && v[2] <= 0.05 && v[3] >= 0.95,
-            (Some("sc" | "scn"), 1) => v[0] <= 0.05,
-            (Some("sc" | "scn"), 3) => v.iter().all(|&x| x <= 0.05),
-            (Some("sc" | "scn"), 4) => v[0] <= 0.05 && v[1] <= 0.05 && v[2] <= 0.05 && v[3] >= 0.95,
+        if self.op.is_none() && self.space == Space::DeviceGray {
+            return true;
+        }
+        match (self.space, v.len()) {
+            (Space::DeviceGray | Space::Gray, 1) => v[0] <= 0.05,
+            (Space::DeviceRGB | Space::Rgb, 3) => v.iter().all(|&x| x <= 0.05),
+            (Space::DeviceCMYK | Space::Cmyk, 4) => v[0] <= 0.05 && v[1] <= 0.05 && v[2] <= 0.05 && v[3] >= 0.95,
+            (Space::SepBlack, 1) => v[0] >= 0.95,
             _ => false,
         }
     }
@@ -135,20 +156,82 @@ fn num(o: &Object) -> Option<f64> {
     }
 }
 
-/// Updates `fill` for a fill operator (g / rg / k / sc / scn); other operators are ignored.
-pub fn track(fill: &mut Fill, op: &str, operands: &[Object]) {
+/// Space of a built-in colour space name (anything else: `Other`).
+pub fn builtin_space(name: &[u8]) -> Space {
+    match name {
+        b"DeviceGray" | b"G" => Space::DeviceGray,
+        b"DeviceRGB" | b"RGB" => Space::DeviceRGB,
+        b"DeviceCMYK" | b"CMYK" => Space::DeviceCMYK,
+        b"CalGray" => Space::Gray,
+        _ => Space::Other,
+    }
+}
+
+/// Space of the operand of `cs`, resolving names in the `/ColorSpace` resources.
+pub fn space_of(doc: &Document, name: &[u8], resources: Option<&Dictionary>) -> Space {
+    if colorspace::is_builtin_name(name) {
+        return builtin_space(name);
+    }
+    let obj = Object::Name(name.to_vec());
+    if let Ok(arr) = colorspace::resolve_object(doc, &obj, resources).as_array() {
+        let item = |i: usize| arr.get(i).map(|o| doc.dereference(o).map(|(_, x)| x).unwrap_or(o)).and_then(|o| o.as_name().ok());
+        if item(0) == Some(b"Separation".as_slice()) {
+            return if item(1) == Some(b"Black".as_slice()) { Space::SepBlack } else { Space::Other };
+        }
+    }
+    match colorspace::read(doc, &obj, resources, 0) {
+        Some(cs) => match (cs.name.as_str(), cs.components) {
+            ("DeviceGray", _) => Space::DeviceGray,
+            ("DeviceRGB", _) => Space::DeviceRGB,
+            ("DeviceCMYK", _) => Space::DeviceCMYK,
+            ("CalGray", _) | ("ICCBased", 1) => Space::Gray,
+            ("CalRGB", _) | ("ICCBased", 3) => Space::Rgb,
+            ("ICCBased", 4) => Space::Cmyk,
+            _ => Space::Other,
+        },
+        None => Space::Other,
+    }
+}
+
+/// Initial colour a `cs` sets (PDF 32000 8.6): 0 for every component, except DeviceCMYK
+/// (0 0 0 1) and Separation (tint 1).
+fn initial_values(space: Space) -> Vec<f64> {
+    match space {
+        Space::DeviceGray | Space::Gray => vec![0.0],
+        Space::DeviceRGB | Space::Rgb => vec![0.0; 3],
+        Space::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
+        Space::Cmyk => vec![0.0; 4],
+        Space::SepBlack => vec![1.0],
+        Space::Other => vec![],
+    }
+}
+
+/// Updates `fill` for a fill operator (g / rg / k / cs / sc / scn); other operators are
+/// ignored. `space_of` resolves the colour space named by `cs`.
+pub fn track(fill: &mut Fill, op: &str, operands: &[Object], space_of: &dyn Fn(&[u8]) -> Space) {
     match op {
         "g" | "rg" | "k" => {
-            let need = match op { "g" => 1, "rg" => 3, _ => 4 };
+            let (need, space) = match op {
+                "g" => (1, Space::DeviceGray),
+                "rg" => (3, Space::DeviceRGB),
+                _ => (4, Space::DeviceCMYK),
+            };
             let v: Vec<f64> = operands.iter().filter_map(num).collect();
             if v.len() == need {
-                *fill = Fill { op: Some(op.to_string()), values: v };
+                *fill = Fill { space, op: Some(op.to_string()), values: v };
+            }
+        }
+        "cs" => {
+            if let Some(name) = operands.last().and_then(|o| o.as_name().ok()) {
+                let space = space_of(name);
+                *fill = Fill { space, op: Some("cs".into()), values: initial_values(space) };
             }
         }
         "sc" | "scn" => {
-            // a trailing name (pattern) means no plain color: counted as 0 operands, like Java
+            // a trailing name (pattern) means no plain colour
             let v: Vec<f64> = if operands.last().is_some_and(|o| matches!(o, Object::Name(_))) { vec![] } else { operands.iter().filter_map(num).collect() };
-            *fill = Fill { op: Some(op.to_string()), values: v };
+            fill.op = Some(op.to_string());
+            fill.values = v;
         }
         _ => {}
     }
@@ -159,7 +242,7 @@ fn real(v: f64) -> Object {
 }
 
 /// Operators to set before drawing a stencil, or None if the fill stays as it is
-/// (not black — an intentional color — or nothing to change).
+/// (not black — an intentional colour — or nothing to change).
 pub fn fill_ops(current: &Fill, change: FillChange) -> Option<Vec<lopdf::content::Operation>> {
     use lopdf::content::Operation as Op;
     if !current.is_black() {
@@ -180,14 +263,15 @@ pub fn fill_ops(current: &Fill, change: FillChange) -> Option<Vec<lopdf::content
             }
             let v = 1.0 - l;
             let vals = &current.values;
-            Some(match (current.op.as_deref(), vals.len()) {
-                (None, _) | (Some("g"), _) => vec![Op::new("g", vec![real(v)])],
-                (Some("rg"), _) => vec![Op::new("rg", vec![real(v), real(v), real(v)])],
-                (Some("k"), _) => vec![Op::new("k", vec![real(0.0), real(0.0), real(0.0), real(l)])],
-                (Some(op @ ("sc" | "scn")), 1) => vec![Op::new(op, vec![real(v)])],
-                (Some(op @ ("sc" | "scn")), 3) => vec![Op::new(op, vec![real(v), real(v), real(v)])],
-                (Some(op @ ("sc" | "scn")), 4) => vec![Op::new(op, vec![real(vals[0]), real(vals[1]), real(vals[2]), real(l)])],
-                _ => return None,
+            Some(match current.space {
+                Space::DeviceGray => vec![Op::new("g", vec![real(v)])],
+                Space::DeviceRGB => vec![Op::new("rg", vec![real(v), real(v), real(v)])],
+                Space::DeviceCMYK => vec![Op::new("k", vec![real(0.0), real(0.0), real(0.0), real(l)])],
+                Space::Gray => vec![Op::new("scn", vec![real(v)])],
+                Space::Rgb => vec![Op::new("scn", vec![real(v), real(v), real(v)])],
+                Space::Cmyk => vec![Op::new("scn", vec![real(vals[0]), real(vals[1]), real(vals[2]), real(l)])],
+                Space::SepBlack => vec![Op::new("scn", vec![real(l)])],
+                Space::Other => return None,
             })
         }
     }
@@ -252,19 +336,66 @@ mod tests {
     }
 
     #[test]
-    fn fill_rules_match_java() {
+    fn fill_rules() {
+        let b = &builtin_space;
         let mut f = Fill::default();
         assert!(fill_ops(&f, FillChange::DeviceGray(1.0)).is_none());
         assert!(fill_ops(&f, FillChange::DeviceGray(0.8)).is_some());
-        track(&mut f, "k", &[0.into(), 0.into(), 0.into(), 1.into()]);
+        track(&mut f, "k", &[0.into(), 0.into(), 0.into(), 1.into()], b);
         let ops = fill_ops(&f, FillChange::Recolor(0.7)).unwrap();
         assert_eq!(ops[0].operator, "k");
         assert!((ops[0].operands[3].as_float().unwrap() - 0.7).abs() < 1e-6);
         let ops = fill_ops(&f, FillChange::DeviceGray(1.0)).unwrap();
         assert_eq!(ops[0].operator, "g");
-        track(&mut f, "rg", &[1.into(), 0.into(), 0.into()]);
+        track(&mut f, "rg", &[1.into(), 0.into(), 0.into()], b);
         assert!(fill_ops(&f, FillChange::DeviceGray(1.0)).is_none(), "red stays red");
-        track(&mut f, "scn", &[Object::Name(b"P0".to_vec())]);
+        track(&mut f, "scn", &[Object::Name(b"P0".to_vec())], b);
         assert!(!f.is_black());
+    }
+
+    /// `cs` sets the initial colour of the space (PDF 32000 8.6), resolved by name.
+    #[test]
+    fn cs_sets_the_initial_colour_of_its_space() {
+        let mut doc = Document::with_version("1.5");
+        let tint = doc.add_object(dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1 });
+        let icc4 = doc.add_object(lopdf::Stream::new(dictionary! { "N" => 4 }, vec![]));
+        let icc1 = doc.add_object(lopdf::Stream::new(dictionary! { "N" => 1 }, vec![]));
+        let sep = |colorant: &[u8]| Object::Array(vec![Object::Name(b"Separation".to_vec()), Object::Name(colorant.to_vec()), Object::Name(b"DeviceCMYK".to_vec()), tint.into()]);
+        let res = dictionary! { "ColorSpace" => dictionary! {
+            "Spot" => sep(b"PANTONE 185 C"),
+            "Blk" => sep(b"Black"),
+            "Icc4" => vec![Object::Name(b"ICCBased".to_vec()), icc4.into()],
+            "Icc1" => vec![Object::Name(b"ICCBased".to_vec()), icc1.into()],
+            "Gray" => "DeviceGray",
+        } };
+        let resolve = |n: &[u8]| space_of(&doc, n, Some(&res));
+        let after = |ops: &[(&str, Vec<Object>)]| {
+            let mut f = Fill::default();
+            for (op, operands) in ops {
+                track(&mut f, op, operands, &resolve);
+            }
+            f
+        };
+        let name = |n: &[u8]| vec![Object::Name(n.to_vec())];
+        // spot colour: full tint after cs, no ink at 0: never black
+        assert!(!after(&[("cs", name(b"Spot"))]).is_black());
+        assert!(!after(&[("cs", name(b"Spot")), ("scn", vec![0.into()])]).is_black());
+        // a Black separation is black at full tint, and is recoloured with its own operator
+        let f = after(&[("cs", name(b"Blk"))]);
+        assert!(f.is_black());
+        let ops = fill_ops(&f, FillChange::Recolor(0.7)).unwrap();
+        assert_eq!((ops[0].operator.as_str(), ops[0].operands.len()), ("scn", 1));
+        assert!(!after(&[("cs", name(b"Blk")), ("scn", vec![Object::Real(0.2)])]).is_black());
+        // ICC CMYK starts at 0 0 0 0 (no ink); 0 0 0 1 is black
+        assert!(!after(&[("cs", name(b"Icc4"))]).is_black());
+        assert!(after(&[("cs", name(b"Icc4")), ("scn", vec![0.into(), 0.into(), 0.into(), 1.into()])]).is_black());
+        // ICC gray and named DeviceGray start black
+        assert!(after(&[("cs", name(b"Icc1"))]).is_black());
+        assert!(after(&[("cs", name(b"Gray"))]).is_black());
+        // DeviceCMYK via cs starts at 0 0 0 1; Pattern never black
+        assert!(after(&[("cs", name(b"DeviceCMYK"))]).is_black());
+        assert!(!after(&[("cs", name(b"Pattern"))]).is_black());
+        // 4 operands in a gray space are not CMYK black
+        assert!(!after(&[("sc", vec![0.into(), 0.into(), 0.into(), 1.into()])]).is_black());
     }
 }

@@ -12,7 +12,7 @@ use crate::imaging::resize::{self, Algorithm, DitherMode, Params};
 use crate::imaging::tiff;
 use crate::log::Log;
 use crate::pdf::extract::{self, ExtractError};
-use crate::pdf::color::{self, FillChange};
+use crate::pdf::color::{self, Fill, FillChange};
 use crate::pdf::geom::Affine;
 use crate::pdf::scan::{self, Action, PlacedImage, ScanOptions};
 use crate::pdf::write::{self, Edit, EditKind, OwnerChanges, OwnerRef};
@@ -255,11 +255,24 @@ fn image_action_sig(img: &PlacedImage, s: &Settings, has_mask: bool) -> Option<I
     }
 }
 
+impl ImageActionSig {
+    /// True when the draw changes a stencil fill, which depends on the fill in force.
+    fn changes_fill(&self) -> bool {
+        match self {
+            ImageActionSig::Remove => false,
+            ImageActionSig::Resize { fill, .. } | ImageActionSig::Holes { fill, .. } | ImageActionSig::InPlaceColor { fill, .. } => fill.is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct FormVariantSig {
     direct_sigs: Vec<((String, u32), ImageActionSig)>,
     child_swaps: Vec<((String, u32), lopdf::ObjectId)>,
     inherited_res: Option<lopdf::Dictionary>,
+    /// Caller's fill, when a stencil fill inside the form is changed: invocations with a
+    /// black fill and with a coloured one need different streams.
+    entry_fill: Option<Fill>,
 }
 
 impl FormVariantSig {
@@ -273,6 +286,8 @@ struct FormResolution {
     form_swaps: Vec<(OwnerRef, String, u32, lopdf::ObjectId)>,
     form_depth: HashMap<lopdf::ObjectId, usize>,
     form_fallbacks: HashMap<lopdf::ObjectId, Option<lopdf::Dictionary>>,
+    /// Fill in force when each rewritten form starts (that of its invocations).
+    form_entry_fill: HashMap<lopdf::ObjectId, Fill>,
 }
 
 /// Resolves shared and nested Form XObjects bottom-up so compatible draws share one form
@@ -301,6 +316,7 @@ fn resolve_form_variants(
     let mut form_swaps: Vec<(OwnerRef, String, u32, lopdf::ObjectId)> = Vec::new();
     let mut form_depth: HashMap<lopdf::ObjectId, usize> = HashMap::new();
     let mut form_fallbacks: HashMap<lopdf::ObjectId, Option<lopdf::Dictionary>> = HashMap::new();
+    let mut form_entry_fill: HashMap<lopdf::ObjectId, Fill> = HashMap::new();
 
     for d in (1..=max_depth).rev() {
         let mut by_form: Vec<(lopdf::ObjectId, Vec<&scan::FormInvocation>)> = Vec::new();
@@ -326,7 +342,8 @@ fn resolve_form_variants(
                 } else {
                     inv.inherited_resources.clone()
                 };
-                let sig = FormVariantSig { direct_sigs, child_swaps, inherited_res };
+                let entry_fill = direct_sigs.iter().any(|(_, sig)| sig.changes_fill()).then(|| inv.entry_fill.clone());
+                let sig = FormVariantSig { direct_sigs, child_swaps, inherited_res, entry_fill };
                 if let Some((_, list)) = variants.iter_mut().find(|(v_sig, _)| v_sig == &sig) {
                     list.push(inv);
                 } else {
@@ -379,6 +396,7 @@ fn resolve_form_variants(
                         .and_then(|(d, ids)| d.cloned().or_else(|| ids.first().and_then(|pid| doc.get_dictionary(*pid).ok()).cloned()))
                 });
                 form_fallbacks.entry(target_id).or_insert(fallback);
+                form_entry_fill.entry(target_id).or_insert_with(|| first_inv.entry_fill.clone());
 
                 for ((child_name, child_occ), child_target) in sig.child_swaps {
                     form_swaps.push((OwnerRef::Form(target_id), child_name, child_occ, child_target));
@@ -410,7 +428,7 @@ fn resolve_form_variants(
         })
         .collect();
 
-    Ok(FormResolution { effective_owner, form_swaps, form_depth, form_fallbacks })
+    Ok(FormResolution { effective_owner, form_swaps, form_depth, form_fallbacks, form_entry_fill })
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -490,7 +508,7 @@ pub fn run(job: JobInput, cancel: &AtomicBool, log: &Log, progress: &(dyn Fn(Pro
         None
     };
 
-    let FormResolution { effective_owner, form_swaps, form_depth, form_fallbacks } =
+    let FormResolution { effective_owner, form_swaps, form_depth, form_fallbacks, form_entry_fill } =
         resolve_form_variants(&mut doc, &result, s, mask.is_some(), log)?;
     let images = result.images;
 
@@ -748,7 +766,12 @@ pub fn run(job: JobInput, cancel: &AtomicBool, log: &Log, progress: &(dyn Fn(Pro
         let mut taken: HashSet<String> = existing;
         let xobjects_now = lopdf::Dictionary::new();
         let mut form_names: HashMap<lopdf::ObjectId, String> = HashMap::new();
-        let mut changes = OwnerChanges { owner: *owner, new_xobjects: vec![], new_xobject_refs: vec![], edits: vec![], fallback_resources: fallback };
+        let initial_fill = match owner {
+            OwnerRef::Form(fid) => form_entry_fill.get(fid).cloned().unwrap_or_default(),
+            OwnerRef::Page(_) => Fill::default(),
+        };
+        let mut changes =
+            OwnerChanges { owner: *owner, new_xobjects: vec![], new_xobject_refs: vec![], edits: vec![], fallback_resources: fallback, initial_fill };
         for entry in items {
             match entry {
                 OwnerEntry::SwapForm { name, occurrence, target } => {
