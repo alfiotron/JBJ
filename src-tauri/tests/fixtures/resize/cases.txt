@@ -1,0 +1,14 @@
+# name input dstW dstH ALGO DITHER rotation aa aaMax adaptive blackLift   (outputs: java_<name>.tif, made by the original Java MangaResize)
+mitchell_blue in_wiz 272 355 MITCHELL BLUE_NOISE 0 1.0 1.1 true 0
+mitchell_decorr3 in_wiz 272 355 MITCHELL DECORR3 0 1.0 1.1 true 0
+lanczos_blue in_wiz 272 355 LANCZOS BLUE_NOISE 0 1.0 1.1 true 0
+lanczos_decorr3 in_wiz 272 355 LANCZOS DECORR3 0 1.0 1.1 true 0
+bicubic_blue in_wiz 272 355 BICUBIC BLUE_NOISE 0 1.0 1.1 true 0
+bicubic_decorr3 in_wiz 272 355 BICUBIC DECORR3 0 1.0 1.1 true 0
+bspline_blue in_wiz 272 355 BSPLINE BLUE_NOISE 0 1.0 1.1 true 0
+bspline_decorr3 in_wiz 272 355 BSPLINE DECORR3 0 1.0 1.1 true 0
+upscale in_wiz 543 709 MITCHELL DECORR3 0 1.0 1.1 true 0
+adaptive_down in_wiz 133 174 MITCHELL DECORR3 0 1.0 1.1 true 0
+rotation in_wiz 272 355 MITCHELL BLUE_NOISE -2.5 1.0 1.1 true 0
+blacklift_aa in_biz 158 211 BICUBIC DECORR3 0 1.0 1.5 true 0.08
+blackiszero in_biz 158 211 LANCZOS BLUE_NOISE 1.3 1.0 1.1 false 0

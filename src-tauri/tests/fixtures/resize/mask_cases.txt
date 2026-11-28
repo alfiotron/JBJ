@@ -1,0 +1,5 @@
+# name input dpiX dpiY coverage edgeKeep minArea threshold   (outputs: javamask_<name>.tif, made by the original Java BlueNoiseMask)
+default in_wiz 812.8 812.8 0.85 3 1200 20
+strong in_wiz 1200 1200 0.60 1 300 20
+asym in_wiz 1200 600 0.85 3 1200 20
+blackiszero in_biz 1200 1200 0.80 2 300 20

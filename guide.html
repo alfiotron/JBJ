@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Guida di JBJ</title>
+<link rel="stylesheet" href="/src/styles.css">
+<link rel="stylesheet" href="/src/guide.css">
+</head>
+<body class="guide">
+<a class="skip" href="#article" data-i18n="guide.skip">Vai al testo</a>
+<aside class="g-side">
+  <div class="g-search">
+    <input type="search" id="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="guide.search" data-i18n-aria="guide.search">
+    <p class="g-count" id="count" role="status"></p>
+  </div>
+  <nav id="toc" data-i18n-aria="guide.contents" aria-label="Indice"></nav>
+</aside>
+<main class="g-main" id="main" tabindex="-1">
+  <p class="g-meta"><span id="version"></span><span id="langNote" data-i18n="guide.langNote" hidden></span></p>
+  <article id="article" tabindex="-1"></article>
+</main>
+<script type="module" src="/src/guide.ts"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "guide-links",
+  "description": "Open the guide's references in the default browser",
+  "windows": ["guide"],
+  "permissions": [
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://www.yumpu.com/en/document/view/39298501/copydot-toolkit-kodak" },
+        { "url": "https://www.sec.gov/Archives/edgar/data/31235/000003123505000079/exhibit991.txt" },
+        { "url": "https://help.fiery.com/cws/FieryXF/7.2_cws_6.7/en-us/GUID-9E9AF1D3-05C6-4DA2-8E09-35084584642C.html" }
+      ]
+    }
+  ]
+}

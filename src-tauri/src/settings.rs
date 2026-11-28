@@ -1,0 +1,427 @@
+//! User settings and printers, saved as JSON in the app config folder.
+//! Keys kept from the Java tool's `SettingsManager` use the same JSON names,
+//! so an old `settings.json` is read as well (unknown/dropped keys are ignored).
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const FILE_NAME: &str = "settings.json";
+pub const DEFAULT_PREFIX: &str = "Processed_";
+pub const ALGORITHMS: [&str; 5] = ["copydot", "mitchell", "lanczos", "bicubic", "bspline"];
+pub const DITHER_MODES: [&str; 2] = ["bluenoise", "decorr3"];
+pub const MIN_DPI: f64 = 50.0;
+pub const MAX_DPI: f64 = 5000.0;
+pub const MAX_RECENT_FILES: usize = 10;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Printer {
+    pub name: String,
+    /// Horizontal resolution (dpi)
+    pub x: f64,
+    /// Vertical resolution (dpi)
+    pub y: f64,
+}
+
+impl Printer {
+    fn new(name: &str, x: f64, y: f64) -> Self {
+        Self { name: name.into(), x, y }
+    }
+}
+
+/// The Java tool's hard-coded list.
+pub fn default_printers() -> Vec<Printer> {
+    vec![
+        Printer::new("generale 1200 dpi", 1200.0, 1200.0),
+        Printer::new("HP T390/T420, Océ Varioprint", 600.0, 600.0),
+        Printer::new("HP Indigo 7K/12K/15K/100K", 812.8, 812.8),
+        Printer::new("HP Indigo 12K HD/15K HD", 1625.6, 1625.6),
+        Printer::new("Xerox Nuvera", 1200.0, 600.0),
+        Printer::new("Kyocera 15000C", 600.0, 1200.0),
+        Printer::new("Neos 1200x900 Vertical", 1200.0, 900.0),
+        Printer::new("Neos 900x1200 Horizontal", 900.0, 1200.0),
+    ]
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    // ── General (new) ──
+    /// "" = follow the system language, otherwise "it" | "en".
+    pub language: String,
+    pub printers: Vec<Printer>,
+    pub selected_printer: usize,
+    /// "same" = next to the original, "ask" = ask on every job.
+    pub output_folder: String,
+    pub output_prefix: String,
+    /// Last folder used in the Open dialog (Java key `lastpath`).
+    #[serde(rename = "lastpath")]
+    pub last_path: String,
+    /// Recently opened PDF paths, most recent first (capped at `MAX_RECENT_FILES`).
+    pub recent_files: Vec<String>,
+
+    // ── Processing (Java keys) ──
+    pub enable_resize: bool,
+    /// Skip/remove images outside the trim box.
+    pub enable_remove_strips: bool,
+    /// Check grayscale images that are really bitmaps.
+    pub grayscale: bool,
+    pub adaptive_downscale: bool,
+    pub black_lift: f32,
+
+    // ── Resampling (new, were hard-coded) ──
+    pub algorithm: String,
+    pub dither_mode: String,
+    pub anti_alias: f32,
+    pub anti_alias_max: f32,
+
+    // ── Solid blacks (Java keys) ──
+    /// "Retino blue noise": holes in solid blacks (toner presses), amount = black_coverage.
+    pub lighten_solid_blacks: bool,
+    pub black_coverage: f64,
+    pub black_relief_edge_keep_pixels: u32,
+    pub black_relief_min_solid_area_pixels: u32,
+    pub solid_black_threshold: u32,
+    /// "Inchiostro K" value (1.0 = 100K, solid black); used when `rewrite_black` is on.
+    pub mask_black_level: f32,
+    /// "Inchiostro K" switch (new): rewrite the solid black at `mask_black_level`.
+    pub rewrite_black: bool,
+    pub device_gray: bool,
+
+    // ── Advanced (new) ──
+    pub debug: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            printers: default_printers(),
+            selected_printer: 0,
+            output_folder: "same".into(),
+            output_prefix: DEFAULT_PREFIX.into(),
+            last_path: String::new(),
+            recent_files: Vec::new(),
+            enable_resize: true,
+            enable_remove_strips: true,
+            grayscale: false,
+            adaptive_downscale: true,
+            black_lift: 0.0,
+            algorithm: "copydot".into(),
+            dither_mode: "bluenoise".into(),
+            anti_alias: 1.0,
+            anti_alias_max: 1.1,
+            lighten_solid_blacks: false,
+            black_coverage: 0.85,
+            black_relief_edge_keep_pixels: 3,
+            black_relief_min_solid_area_pixels: 1200,
+            solid_black_threshold: 20,
+            mask_black_level: 1.0,
+            rewrite_black: false,
+            device_gray: false,
+            debug: false,
+        }
+    }
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+impl Settings {
+    /// Brings every value back into a safe range, so a hand-edited or old file never breaks a job.
+    pub fn sanitize(&mut self) {
+        let d = Settings::default();
+        if !matches!(self.language.as_str(), "" | "it" | "en") {
+            self.language.clear();
+        }
+
+        self.printers.retain(|p| !p.name.trim().is_empty());
+        for p in &mut self.printers {
+            p.name = p.name.trim().to_string();
+            p.x = finite_or(p.x, 1200.0).clamp(MIN_DPI, MAX_DPI);
+            p.y = finite_or(p.y, 1200.0).clamp(MIN_DPI, MAX_DPI);
+        }
+        if self.printers.is_empty() {
+            self.printers = default_printers();
+            self.selected_printer = d.selected_printer;
+        }
+        if self.selected_printer >= self.printers.len() {
+            self.selected_printer = 0;
+        }
+
+        if !matches!(self.output_folder.as_str(), "same" | "ask") {
+            self.output_folder = d.output_folder.clone();
+        }
+        // An empty prefix would overwrite the original PDF: never allow it.
+        let prefix: String = self
+            .output_prefix
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        self.output_prefix = if prefix.trim().is_empty() { DEFAULT_PREFIX.into() } else { prefix };
+
+        if !ALGORITHMS.contains(&self.algorithm.as_str()) {
+            self.algorithm = d.algorithm.clone();
+        }
+        if !DITHER_MODES.contains(&self.dither_mode.as_str()) {
+            self.dither_mode = d.dither_mode.clone();
+        }
+        self.anti_alias = finite_or(self.anti_alias as f64, 1.0).clamp(1.0, 3.0) as f32;
+        self.anti_alias_max = finite_or(self.anti_alias_max as f64, 1.1).clamp(1.0, 3.0) as f32;
+        if self.anti_alias_max < self.anti_alias {
+            self.anti_alias_max = self.anti_alias;
+        }
+        self.black_lift = finite_or(self.black_lift as f64, 0.0).clamp(0.0, 1.0) as f32;
+        self.black_coverage = finite_or(self.black_coverage, 0.85).clamp(0.0, 1.0);
+        self.black_relief_edge_keep_pixels = self.black_relief_edge_keep_pixels.min(100);
+        self.black_relief_min_solid_area_pixels = self.black_relief_min_solid_area_pixels.min(10_000_000);
+        self.solid_black_threshold = self.solid_black_threshold.min(255);
+        // Same range as Java's setMaskBlackLevel.
+        self.mask_black_level = finite_or(self.mask_black_level as f64, 1.0).clamp(0.1, 1.0) as f32;
+        let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.recent_files {
+            if p.is_empty() || !seen.insert(p.clone()) {
+                continue;
+            }
+            deduped.push(p.clone());
+            if deduped.len() == MAX_RECENT_FILES {
+                break;
+            }
+        }
+        self.recent_files = deduped;
+    }
+
+    /// "it" or "en": the saved choice, else the system language (English → en, anything else → it).
+    pub fn effective_language(&self) -> &'static str {
+        match self.language.as_str() {
+            "en" => "en",
+            "it" => "it",
+            _ => match sys_locale::get_locale() {
+                Some(l) if l.to_lowercase().starts_with("en") => "en",
+                _ => "it",
+            },
+        }
+    }
+
+    /// Reads the file; a missing or unreadable file gives the defaults.
+    pub fn load(path: &Path) -> Self {
+        let text = fs::read_to_string(path).ok();
+        let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default();
+        // "Inchiostro K" has its own switch now. Files without it: in the Java tool (no
+        // "printers" key) the black level worked only with "lighten solid blacks" on; in JBJ
+        // 0.2.1 it worked whenever it was below 100 %.
+        let json = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        if let Some(v) = json.filter(|v| v.get("rewriteBlack").is_none()) {
+            let from_java = v.get("printers").is_none();
+            s.rewrite_black = s.mask_black_level < 0.99 && (!from_java || s.lighten_solid_blacks);
+        }
+        s.sanitize();
+        s
+    }
+
+    /// Writes atomically (temporary file + rename), so a crash never leaves a half-written file.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp: PathBuf = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
+    }
+
+    /// Applies a partial update (only the keys present in `patch`), then sanitizes.
+    pub fn merged(&self, patch: &serde_json::Value) -> Result<Self, String> {
+        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let (Some(obj), Some(p)) = (value.as_object_mut(), patch.as_object()) else {
+            return Err("settings patch must be an object".into());
+        };
+        for (k, v) in p {
+            obj.insert(k.clone(), v.clone());
+        }
+        let mut next: Settings = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        next.sanitize();
+        Ok(next)
+    }
+
+    /// Back to the defaults, keeping language, last folder and recent files (not processing options).
+    pub fn reset(&self) -> Self {
+        Settings {
+            language: self.language.clone(),
+            last_path: self.last_path.clone(),
+            recent_files: self.recent_files.clone(),
+            ..Settings::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jbj-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join(FILE_NAME)
+    }
+
+    #[test]
+    fn defaults_match_java() {
+        let s = Settings::default();
+        assert_eq!(s.printers.len(), 8);
+        assert_eq!(s.printers[3], Printer::new("HP Indigo 12K HD/15K HD", 1625.6, 1625.6));
+        // the first printer, "generale 1200 dpi", is selected by default
+        assert_eq!(s.selected_printer, 0);
+        assert_eq!(s.printers[0], Printer::new("generale 1200 dpi", 1200.0, 1200.0));
+        assert!(s.enable_resize && s.enable_remove_strips && s.adaptive_downscale);
+        assert!(!s.lighten_solid_blacks && !s.device_gray && !s.debug);
+        assert_eq!(s.black_coverage, 0.85);
+        assert_eq!(s.solid_black_threshold, 20);
+        assert_eq!(s.black_relief_min_solid_area_pixels, 1200);
+        assert_eq!(s.algorithm, "copydot");
+        assert_eq!(s.dither_mode, "bluenoise");
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let path = temp_file("missing");
+        assert_eq!(Settings::load(&path), Settings::default());
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let path = temp_file("roundtrip");
+        let mut s = Settings::default();
+        s.printers.push(Printer::new("Test", 720.0, 360.0));
+        s.selected_printer = 8;
+        s.debug = true;
+        s.language = "en".into();
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reads_old_java_file() {
+        let path = temp_file("java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"decimals":3,"alpha":1.0,"brightness":0.01,"treshold":80,"grayscale":true,"origin":false,
+               "resampling":"Native","imagemagick":"","algorithm":"","lastpath":"/Lavori",
+               "enableResize":true,"enableMoireBreak":true,"enableRemoveStrips":false,"adaptiveDownscale":false,
+               "blackLift":0.05,"lightenSolidBlacks":true,"blackCoverage":0.7,"blackReliefEdgeKeepPixels":4,
+               "blackReliefMinSolidAreaPixels":900,"solidBlackThreshold":30,"maskBlackLevel":0.8,"deviceGray":true}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert!(s.grayscale && !s.enable_remove_strips && !s.adaptive_downscale);
+        assert_eq!(s.last_path, "/Lavori");
+        assert_eq!(s.black_coverage, 0.7);
+        assert_eq!(s.solid_black_threshold, 30);
+        assert!((s.mask_black_level - 0.8).abs() < 1e-6);
+        // the empty ImageMagick "algorithm" falls back to the native default
+        assert_eq!(s.algorithm, "copydot");
+        assert_eq!(s.printers.len(), 8);
+        // Java: the black level only worked with "lighten solid blacks" on; here it is
+        // independent, so an old file with lightening off must not start rewriting the black
+        assert!(s.rewrite_black, "lightening on: the Java black level was active");
+        fs::write(&path, r#"{"lightenSolidBlacks":false,"maskBlackLevel":0.8}"#).unwrap();
+        assert!(!Settings::load(&path).rewrite_black);
+        // a JBJ file keeps its own switch
+        let mut mine = Settings { mask_black_level: 0.8, ..Settings::default() };
+        mine.save(&path).unwrap();
+        assert!(!Settings::load(&path).rewrite_black);
+        mine.rewrite_black = true;
+        mine.save(&path).unwrap();
+        assert!(Settings::load(&path).rewrite_black);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_file_gives_defaults() {
+        let path = temp_file("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ not json").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sanitize_keeps_values_safe() {
+        let s = Settings::default()
+            .merged(&json!({
+                "outputPrefix": "  ",
+                "maskBlackLevel": 0.01,
+                "blackCoverage": 3.0,
+                "solidBlackThreshold": 999,
+                "antiAlias": 2.0,
+                "antiAliasMax": 1.0,
+                "algorithm": "imagemagick",
+                "language": "de",
+                "printers": [{"name": " ", "x": 600, "y": 600}, {"name": "Wide", "x": 99999, "y": 10}],
+                "selectedPrinter": 7
+            }))
+            .unwrap();
+        assert_eq!(s.output_prefix, DEFAULT_PREFIX);
+        assert!((s.mask_black_level - 0.1).abs() < 1e-6);
+        assert_eq!(s.black_coverage, 1.0);
+        assert_eq!(s.solid_black_threshold, 255);
+        assert_eq!(s.anti_alias_max, s.anti_alias);
+        assert_eq!(s.algorithm, "copydot");
+        assert_eq!(s.language, "");
+        assert_eq!(s.printers, vec![Printer::new("Wide", MAX_DPI, MIN_DPI)]);
+        assert_eq!(s.selected_printer, 0);
+    }
+
+    #[test]
+    fn loads_legacy_anti_alias_values_below_one_as_one() {
+        let path = temp_file("legacy-aa");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"antiAlias":0.5,"antiAliasMax":0.75}"#).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!((s.anti_alias, s.anti_alias_max), (1.0, 1.0));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn prefix_cannot_contain_path_separators() {
+        let s = Settings::default().merged(&json!({"outputPrefix": "../x/"})).unwrap();
+        assert_eq!(s.output_prefix, "..x");
+    }
+
+    #[test]
+    fn no_printers_restores_defaults() {
+        let s = Settings::default().merged(&json!({"printers": []})).unwrap();
+        assert_eq!(s.printers, default_printers());
+    }
+
+    #[test]
+    fn reset_keeps_language_folder_and_recent() {
+        let mut s = Settings { language: "en".into(), last_path: "/x".into(), recent_files: vec!["/a.pdf".into()], debug: true, ..Settings::default() };
+        s.printers.truncate(2);
+        let r = s.reset();
+        assert_eq!(r.language, "en");
+        assert_eq!(r.last_path, "/x");
+        assert_eq!(r.recent_files, vec!["/a.pdf"]);
+        assert!(!r.debug);
+        assert_eq!(r.printers.len(), 8);
+    }
+
+    #[test]
+    fn recent_files_are_deduped_capped_and_sanitized() {
+        let raw: Vec<String> = std::iter::once(String::new())
+            .chain(std::iter::once("/a.pdf".into()))
+            .chain((0..15).map(|i| format!("/f{i}.pdf")))
+            .chain(std::iter::once("/a.pdf".into()))
+            .collect();
+        let s = Settings::default().merged(&json!({ "recentFiles": raw })).unwrap();
+        assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(s.recent_files[0], "/a.pdf");
+        assert_eq!(s.recent_files[9], "/f8.pdf");
+    }
+}

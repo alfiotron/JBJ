@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>JBJ</title>
+<link rel="stylesheet" href="/src/styles.css">
+<script>if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add("mac");</script>
+</head>
+<body>
+<h1 class="vh">JBJ</h1>
+<div class="win">
+  <aside>
+    <div class="titlebar-space" data-tauri-drag-region></div>
+    <div class="side">
+      <h2 class="sec" data-i18n="side.printer">Stampante</h2>
+      <div class="group">
+        <div class="row" style="display:block">
+          <select class="pop wide" id="printer" data-i18n-aria="side.printer"></select>
+        </div>
+        <div class="row"><span class="sub" style="font-size:12px" id="printerDpi"></span><button class="link" id="managePrinters" data-i18n="side.manage">Gestisci…</button></div>
+      </div>
+
+      <h2 class="sec" data-i18n="side.resampling">Ricampionamento</h2>
+      <div class="group">
+        <label class="row"><span data-i18n="opt.resize">Ridimensiona immagini</span> <input type="checkbox" class="switch" data-key="enableResize" data-kind="bool"></label>
+        <div class="row"><span data-i18n="opt.algorithm">Algoritmo</span>
+          <select class="pop" data-i18n-aria="opt.algorithm" data-key="algorithm">
+            <option value="copydot" data-i18n="algo.copydot">Copydot Toolkit</option>
+            <option value="mitchell" data-i18n="algo.mitchell">Mitchell</option>
+            <option value="lanczos" data-i18n="algo.lanczos">Lanczos</option>
+            <option value="bicubic" data-i18n="algo.bicubic">Bicubico</option>
+            <option value="bspline" data-i18n="algo.bspline">B-Spline</option>
+          </select>
+        </div>
+        <div class="row"><span data-i18n="opt.dither">Dithering</span>
+          <select class="pop" data-i18n-aria="opt.dither" data-key="ditherMode">
+            <option value="bluenoise" data-i18n="dither.bluenoise">Blue noise</option>
+            <option value="decorr3" data-i18n="dither.decorr3">Decorr3</option>
+          </select>
+        </div>
+        <label class="row"><span data-i18n="opt.adaptive">Riduzione adattiva</span> <input type="checkbox" class="switch" data-key="adaptiveDownscale" data-kind="bool" data-off-copydot></label>
+      </div>
+
+      <h2 class="sec" data-i18n="side.blacks">Neri pieni</h2>
+      <div class="group">
+        <label class="row"><span><span data-i18n="opt.lighten">Retino blue noise</span><span class="sub" data-i18n="opt.lighten.sub"></span></span><input type="checkbox" class="switch" data-key="lightenSolidBlacks" data-kind="bool"></label>
+        <div class="row"><span data-i18n="opt.coverage">Copertura</span> <span><input class="num" type="number" min="1" max="100" step="1" data-key="blackCoverage" data-kind="pct" data-needs="lightenSolidBlacks" data-i18n-aria="opt.coverage"><span class="unit">%</span></span></div>
+        <label class="row"><span><span data-i18n="opt.kink">Inchiostro K</span><span class="sub" data-i18n="opt.kink.sub"></span></span><input type="checkbox" class="switch" data-key="rewriteBlack" data-kind="bool"></label>
+        <div class="row"><span data-i18n="opt.kvalue">Valore K</span> <span><input class="num" type="number" min="10" max="100" step="5" data-key="maskBlackLevel" data-kind="pct" data-needs="rewriteBlack" data-i18n-aria="opt.kvalue"><span class="unit">%</span></span></div>
+        <label class="row"><span><span data-i18n="opt.devicegray">Converti in DeviceGray</span><span class="sub" data-i18n="opt.devicegray.sub"></span></span><input type="checkbox" class="switch" data-key="deviceGray" data-kind="bool"></label>
+      </div>
+
+      <h2 class="sec" data-i18n="side.page">Pagina</h2>
+      <div class="group">
+        <label class="row"><span><span data-i18n="opt.trim">Togli immagini fuori taglio</span><span class="sub" data-i18n="opt.trim.sub"></span></span><input type="checkbox" class="switch" data-key="enableRemoveStrips" data-kind="bool"></label>
+        <label class="row"><span><span data-i18n="opt.gray">Grigi che sono tratto</span><span class="sub" data-i18n="opt.gray.sub"></span></span><input type="checkbox" class="switch" data-key="grayscale" data-kind="bool"></label>
+      </div>
+      <p class="hint"><span data-i18n="side.hint">Valori di dettaglio in</span> <button class="link" id="openSettingsBlacks" data-i18n="side.hint.link">Impostazioni</button> <span id="settingsShortcut">(⌘,)</span></p>
+    </div>
+  </aside>
+
+  <section class="content" id="content">
+    <header class="toolbar" data-tauri-drag-region>
+      <img class="brand-icon" src="/src/assets/app-icon.svg" width="28" height="28" alt="">
+      <div class="title"><b id="docTitle">JBJ</b><small id="docStatus"></small></div>
+      <span class="spacer" data-tauri-drag-region></span>
+      <button class="tbtn" id="btnOpen" data-i18n-title="tb.open" data-i18n-aria="tb.open">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
+      </button>
+      <button class="tbtn" id="btnReveal" disabled data-i18n-title="tb.reveal" data-i18n-aria="tb.reveal">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg>
+      </button>
+      <button class="tbtn" id="btnHelp" data-i18n-title="tb.help" data-i18n-aria="tb.help">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M7.8 7.8a2.3 2.3 0 1 1 3.3 2.1c-.7.4-1.1.8-1.1 1.6v.3"/><circle cx="10" cy="14.2" r=".4" fill="currentColor"/></svg>
+      </button>
+      <button class="btn" id="btnStop" disabled data-i18n="tb.stop">Interrompi</button>
+      <button class="btn primary big" id="btnStart" disabled data-i18n="tb.start">Avvia</button>
+    </header>
+
+    <p class="banner" id="banner" role="status" hidden></p>
+
+    <div class="main">
+      <div class="doc empty" id="doc">
+        <div class="thumb" aria-hidden="true"></div>
+        <div>
+          <h2 id="docName" data-i18n="doc.empty.title">Apri un PDF per cominciare</h2>
+          <p id="docMeta" data-i18n="doc.empty.text"></p>
+          <div class="path" id="docPath" hidden>
+            <span data-i18n="doc.saveIn">Salva in</span> <i>›</i> <span id="outFolder"></span> <i>›</i> <b id="outName"></b>
+          </div>
+        </div>
+        <button class="btn" id="btnChange" hidden data-i18n="doc.change">Cambia…</button>
+      </div>
+
+      <div class="card" role="status" aria-live="polite">
+        <div class="prog-head"><b id="progTitle"></b><span id="progPct"></span></div>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progBar"><i></i></div>
+        <div class="prog-foot"><span id="progLeft"></span><span id="progRight"></span></div>
+      </div>
+
+      <div class="card" style="padding:0">
+        <ul class="phases" id="phases"></ul>
+      </div>
+
+      <div class="card plan" id="planCard" hidden>
+        <h3 data-i18n="plan.title">Cosa farà JBJ</h3>
+        <ul class="plan-list" id="planList"></ul>
+        <p class="plan-warn" id="planWarn" hidden></p>
+        <details id="planDetails">
+          <summary data-i18n="plan.details">Dettagli immagini</summary>
+          <div class="tablewrap">
+            <table>
+              <thead><tr>
+                <th class="n" data-i18n="plan.col.page">Pag.</th><th data-i18n="plan.col.image">Immagine</th>
+                <th class="n" data-i18n="plan.col.pixels">Pixel</th><th class="n" data-i18n="plan.col.res">Risoluzione</th>
+                <th class="n" data-i18n="plan.col.target">Diventa</th><th data-i18n="plan.col.action">Azione</th>
+              </tr></thead>
+              <tbody id="planRows"></tbody>
+            </table>
+          </div>
+          <p class="hint" id="planMore" hidden></p>
+        </details>
+      </div>
+    </div>
+
+    <div class="drop" aria-hidden="true" data-i18n="doc.drop"></div>
+  </section>
+</div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
