@@ -1157,10 +1157,19 @@ pub fn run(job: JobInput, cancel: &AtomicBool, log: &Log, progress: &(dyn Fn(Pro
         let verify_progress = |done: usize, total: usize| {
             progress(Progress { phase: "verify", done, total, percent: 83.0 + 13.0 * done as f64 / total.max(1) as f64 });
         };
-        let verified = conform::verify_modified_pages_owned(orig_doc, &doc, &conform_plan, s, debug_dir.is_some(), cancel, &verify_progress);
+        let verified = conform::verify_modified_pages_report(orig_doc, &doc, &conform_plan, s, debug_dir.is_some(), cancel, &verify_progress);
         match verified {
-            Ok(n) => {
+            Ok((n, metrics)) => {
                 summary.verified_pages = n;
+                for m in &metrics {
+                    log.detail(&format!("conformance 2B {m}"));
+                }
+                if let Some(worst) = metrics.iter().filter(|m| m.ncc.is_some()).min_by(|a, b| a.ncc.partial_cmp(&b.ncc).unwrap_or(std::cmp::Ordering::Equal)) {
+                    log.line(&format!("conformance 2B lowest correlation: {worst}"));
+                }
+                if let Some(worst) = metrics.iter().max_by(|a, b| a.worst_zone.total_cmp(&b.worst_zone)) {
+                    log.line(&format!("conformance 2B worst zone: {worst}"));
+                }
                 log.line(&format!("conformance check passed: {n} page(s) verified in {:.1}s", t.elapsed().as_secs_f64()));
             }
             Err(ConformanceError::Cancelled) => return Err(JobError::Cancelled),

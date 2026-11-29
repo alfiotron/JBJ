@@ -294,6 +294,23 @@ enum Pixels {
     Faithful,
     FlippedRows,
     InvertedDecode,
+    /// Rows and columns swapped (a width / height or stride mix-up).
+    Transposed,
+    /// The lower half of the image left white (a truncated resample).
+    LowerHalfBlank,
+    /// Nothing left / everything black.
+    Blank,
+    Solid,
+    /// The art moved by 3 pt inside an unchanged placement.
+    ContentShifted,
+}
+
+/// An opaque white box over part of the image area, drawn before or after the image.
+#[derive(Clone, Copy, PartialEq)]
+enum WhiteBox {
+    None,
+    UnderImage,
+    OverImage,
 }
 
 /// The parts of one processed page; `Default` is a faithful replacement.
@@ -307,6 +324,9 @@ struct Variant {
     balloon_dx: f64,
     text_dx: f64,
     image_on_top: bool,
+    white_box: WhiteBox,
+    /// The image is a stencil mask painted with this fill (`None`: an opaque DeviceGray image).
+    stencil_fill: Option<&'static str>,
 }
 
 impl Default for Variant {
@@ -319,15 +339,34 @@ impl Default for Variant {
             balloon_dx: 0.0,
             text_dx: 0.0,
             image_on_top: false,
+            white_box: WhiteBox::None,
+            stencil_fill: None,
         }
     }
+}
+
+/// The image stream of a variant: an opaque DeviceGray image, or a stencil when it has a fill.
+fn variant_image(side: usize, data: Vec<u8>, v: &Variant) -> Stream {
+    let mut image = gray_image_1bit(side, data);
+    if v.stencil_fill.is_some() {
+        image.dict.remove(b"ColorSpace");
+        image.dict.set("ImageMask", true);
+    }
+    image
 }
 
 /// The dialogue deliberately sets no colour: it relies on the page's initial black fill, so a
 /// colour leaked by a rewrite shows on it.
 fn page_content(name: &str, v: &Variant) -> String {
     let m = v.ctm.map(|x| x.to_string()).join(" ");
-    let image = format!("q 55 55 154 154 re W n q {m} cm /{name} Do Q Q");
+    let fill = v.stencil_fill.unwrap_or("");
+    let mut image = format!("q 55 55 154 154 re W n q {fill} {m} cm /{name} Do Q Q");
+    let white = "q 1 g 70 155 50 40 re f Q"; // inside the image, clear of the balloon
+    match v.white_box {
+        WhiteBox::None => {}
+        WhiteBox::UnderImage => image = format!("{white} {image}"),
+        WhiteBox::OverImage => image = format!("{image} {white}"),
+    }
     let bx = 90.0 + v.balloon_dx;
     let balloon = format!("q 1 g {bx} 90 130 60 re f 0 G 2 w {bx} 90 130 60 re S Q");
     let text = format!(
@@ -352,33 +391,44 @@ struct Fixture {
 /// neighbour, so a faithful page is exact); `fault` applies to `FAULT_PAGE` only. The plan
 /// declares what is really written, as the job does (`target_ctm` = the new draw).
 fn fixture(fault: Variant) -> Fixture {
+    fixture_with(Variant::default(), fault)
+}
+
+/// As [`fixture`], with the original of `FAULT_PAGE` drawn as `orig_fault` (box order, stencil fill).
+fn fixture_with(orig_fault: Variant, fault: Variant) -> Fixture {
     let mut orig = Document::with_version("1.6");
     let pages = orig.new_object_id();
     let font = helvetica(&mut orig);
     let source = pack(FAULT_SIDE, 0, |x, y| manga_black(x, y, FAULT_SIDE));
     let mut page_ids = Vec::new();
     let mut orig_images = Vec::new();
-    for _ in 0..PAGE_COUNT {
-        let image = orig.add_object(gray_image_1bit(FAULT_SIDE, source.clone()));
+    let faithful = Variant::default();
+    for i in 0..PAGE_COUNT {
+        let ov = if i + 1 == FAULT_PAGE { &orig_fault } else { &faithful };
+        let image = orig.add_object(variant_image(FAULT_SIDE, source.clone(), ov));
         orig_images.push(image);
-        let content = page_content("Im0", &Variant::default());
+        let content = page_content("Im0", ov);
         page_ids.push(add_page(&mut orig, pages, &content, dictionary! { "Im0" => image }, font));
     }
     finish_document(&mut orig, pages, &page_ids);
 
     let mut out = orig.clone();
     let mut plan = ConformancePlan { modified_pages: (1..=PAGE_COUNT).collect(), ..Default::default() };
-    let faithful = Variant::default();
     for (i, &page_id) in page_ids.iter().enumerate() {
         let page = i as u32 + 1;
         let v = if page == FAULT_PAGE { &fault } else { &faithful };
         let side = FAULT_SIDE * 2;
-        let flipped = v.pixels == Pixels::FlippedRows;
-        let data = pack(side, 0, |x, y| {
-            let sy = if flipped { side - 1 - y } else { y };
-            manga_black(x / 2, sy / 2, FAULT_SIDE)
+        let pixels = v.pixels;
+        let data = pack(side, 0, |x, y| match pixels {
+            Pixels::FlippedRows => manga_black(x / 2, (side - 1 - y) / 2, FAULT_SIDE),
+            Pixels::Transposed => manga_black(y / 2, x / 2, FAULT_SIDE),
+            Pixels::LowerHalfBlank => y < side / 2 && manga_black(x / 2, y / 2, FAULT_SIDE),
+            Pixels::Blank => false,
+            Pixels::Solid => true,
+            Pixels::ContentShifted => manga_black(x.saturating_sub(50) / 2, y / 2, FAULT_SIDE),
+            Pixels::Faithful | Pixels::InvertedDecode => manga_black(x / 2, y / 2, FAULT_SIDE),
         });
-        let mut image = gray_image_1bit(side, data);
+        let mut image = variant_image(side, data, v);
         if v.pixels == Pixels::InvertedDecode {
             image.dict.set("Decode", vec![Object::Integer(1), Object::Integer(0)]);
         }
@@ -487,6 +537,74 @@ fn upside_down_pixels_are_an_image_failure() {
 fn inverted_decode_is_an_image_failure() {
     let f = refused("Decode [1 0]", Variant { pixels: Pixels::InvertedDecode, ..Default::default() }, ConformanceFailureKind::Image);
     assert!(f.detail.contains("inverted"), "{}", f.detail);
+}
+
+// ── broken resamples: each must be refused by check 2B ──
+
+#[test]
+fn transposed_pixels_are_an_image_failure() {
+    refused("transposed", Variant { pixels: Pixels::Transposed, ..Default::default() }, ConformanceFailureKind::Image);
+}
+
+#[test]
+fn truncated_image_is_an_image_failure() {
+    refused("lower half blank", Variant { pixels: Pixels::LowerHalfBlank, ..Default::default() }, ConformanceFailureKind::Image);
+}
+
+#[test]
+fn blank_image_is_an_image_failure() {
+    refused("blank", Variant { pixels: Pixels::Blank, ..Default::default() }, ConformanceFailureKind::Image);
+}
+
+#[test]
+fn solid_black_image_is_an_image_failure() {
+    refused("solid", Variant { pixels: Pixels::Solid, ..Default::default() }, ConformanceFailureKind::Image);
+}
+
+#[test]
+fn art_shifted_inside_its_box_is_an_image_failure() {
+    refused("content +3 pt", Variant { pixels: Pixels::ContentShifted, ..Default::default() }, ConformanceFailureKind::Image);
+}
+
+// ── integration in the page: z-order and colour ──
+
+/// The original draws the image over a white box; the processed page puts the box on top.
+#[test]
+fn bitmap_ended_under_an_opaque_box_is_an_image_failure() {
+    let orig = Variant { white_box: WhiteBox::UnderImage, ..Default::default() };
+    let out = Variant { white_box: WhiteBox::OverImage, ..Default::default() };
+    match verify(&fixture_with(orig, out), true) {
+        Err(ConformanceError::Failed(f)) => {
+            assert_eq!(f.kind, ConformanceFailureKind::Image, "{}", f.detail);
+            assert_eq!(f.page, FAULT_PAGE);
+        }
+        other => panic!("expected an image failure, got {other:?}"),
+    }
+}
+
+/// A red stencil mask (the caller's fill) that comes out black.
+#[test]
+fn coloured_stencil_printed_black_is_an_image_failure() {
+    let red = Variant { stencil_fill: Some("0.85 0.1 0.1 rg"), ..Default::default() };
+    let black = Variant { stencil_fill: Some("0 g"), ..Default::default() };
+    match verify(&fixture_with(red, black), true) {
+        Err(ConformanceError::Failed(f)) => {
+            if let Some((a, b, _)) = f.debug_images.as_ref() {
+                for (n, im) in [("a", a), ("b", b)] {
+                    let mut v = format!("P5\n{} {}\n255\n", im.width, im.height).into_bytes();
+                    v.extend_from_slice(&im.pixels);
+                    std::fs::write(format!("/tmp/jbj_dbg_{n}_{}.pgm", f.detail.len()), v).unwrap();
+                }
+            }
+            assert_eq!(f.kind, ConformanceFailureKind::Image, "{}", f.detail);
+            assert!(f.detail.contains("lost its colour"), "{}", f.detail);
+        }
+        other => panic!("expected an image failure, got {other:?}"),
+    }
+    // the same red stencil kept red passes
+    let red2 = Variant { stencil_fill: Some("0.85 0.1 0.1 rg"), ..Default::default() };
+    let red3 = Variant { stencil_fill: Some("0.85 0.1 0.1 rg"), ..Default::default() };
+    verify(&fixture_with(red2, red3), true).unwrap_or_else(|e| panic!("faithful red stencil refused: {e}"));
 }
 
 // ───────────────────────────── diagnostics ─────────────────────────────

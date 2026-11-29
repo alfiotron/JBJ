@@ -9,12 +9,14 @@
 //!      documents, the two renders must be identical byte for byte.
 //!    - 1B: on the full renders, a bitmap must never darken white paper (a resampled image
 //!      over a white balloon or leaking out of its clip) nor change dark vector artwork
-//!      (text covered or moved).
-//! 2. **Image** — every resampled image keeps its place and its look:
+//!      (text covered or moved). Suspect white-paper pixels are rendered again at 1200 dpi
+//!      without image interpolation: only real ink on paper fails, not a greyed edge pixel.
+//! 2. **Image** — every resampled image keeps its place and stays readable in its page:
 //!    - 2A: page-space centre and size of the new placement match the original one;
-//!    - 2B: on interpolated renders, the image area correlates with the original (NCC, no
-//!      polarity inversion, no shift) and the mean ink of each cell stays within the limits
-//!      the black settings allow.
+//!    - 2B: the page renders, reduced by area averaging to about 72 dpi over the bitmap, must
+//!      correlate (no inversion, mirror, rotation, garbage, shift by whole cells), keep the
+//!      ink the black settings allow overall and per zone, not lose or gain ink entirely on
+//!      a patch (covered, cut), and keep the colour of coloured masks.
 //!
 //! Any failure blocks the save (fail-fast, like a failed image).
 
@@ -40,15 +42,56 @@ use std::sync::{Arc, Mutex};
 pub const RENDER_SCALE: f32 = 2.0;
 /// Largest render (pixels) before the scale is lowered for very large pages.
 const MAX_RENDER_PIXELS: f64 = 40_000_000.0;
-/// NCC search window (pixels at the render scale).
-const SHIFT_RANGE: i32 = 6;
-/// Samples used by one NCC evaluation on large regions (the region is strided above it).
-const NCC_MAX_SAMPLES: usize = 400_000;
-/// Radius of the box low-pass applied before the correlation. Screentones and fine line art
-/// are at or past the Nyquist limit of a 144 dpi render (85 lpi ≈ 1.7 px): there the two
-/// renders only differ by their aliasing, which says nothing about the image. The correlation
-/// compares the shapes (≈ 5 px and up) instead; the mean-ink cells use the raw maps.
-const NCC_BLUR_RADIUS: usize = 2;
+// ── check 2B: page renders reduced by area averaging (screentones and dithering average
+//    out; shapes, polarity, colour and coverage stay) ──
+/// Cell side in base render pixels: 2 px at 144 dpi = 72 dpi.
+const GRID_CELL_PX: usize = 2;
+/// Cells on the long side of the bitmap: at least (small images use 1 px cells)…
+const GRID_MIN: usize = 64;
+/// …and at most (full pages use larger cells).
+const GRID_MAX: usize = 512;
+/// Standard deviation of the ink grid under which an image is "flat" (no correlation).
+const FLAT_STD: f64 = 0.03;
+/// Least correlation of the reduced ink, normal settings / strong changes (holes, black lift,
+/// big reductions). Calibration (2 real books, 9 setting combinations, 3006 images): lowest
+/// legitimate value 0.995; broken resamples in the tests 0.27–0.51.
+const NCC_MIN: f64 = 0.85;
+const NCC_MIN_STRONG: f64 = 0.75;
+/// Whole-cell offsets tried, and the gain over "in place" that means the draw moved.
+const SHIFT_CELLS: i32 = 3;
+const SHIFT_GAIN: f64 = 0.02;
+/// Overall ink of the bitmap: tolerance outside the band the settings allow.
+const INK_TOL_GLOBAL: f32 = 0.04;
+/// Zones (8×8 over the bitmap): one zone this far outside the band fails… (calibration:
+/// worst legitimate zone 0.017)
+const ZONE_TOL_ONE: f32 = 0.15;
+/// …or two neighbouring zones this far.
+const ZONE_TOL_PAIR: f32 = 0.10;
+/// Blurred cells with at least this ink in the original that drop under `CELL_EMPTY` (or the
+/// reverse) count as vanished / appeared; failing from this many cells or this fraction.
+const CELL_INKED: f32 = 0.30;
+const CELL_EMPTY: f32 = 0.03;
+const CELLS_CHANGED_MIN: usize = 16;
+const CELLS_CHANGED_FRACTION: f64 = 0.005;
+/// Colour cells: chroma of the original (0…1), background chroma under which it counts as
+/// neutral, least ink of the bitmap there, largest hue shift, least cells to judge.
+const COLOUR_MIN_CHROMA: f32 = 0.15;
+const COLOUR_NEUTRAL_BG: f32 = 0.05;
+const COLOUR_MIN_INK: f32 = 0.15;
+const COLOUR_MAX_HUE_SHIFT: f32 = 45.0;
+const COLOUR_MIN_CELLS: usize = 4;
+/// Resolution of the close look at suspect white-paper pixels (check 1B).
+const ZOOM_DPI: f32 = 1200.0;
+/// Suspect pixels are grouped in tiles of this many base pixels…
+const ZOOM_TILE: usize = 48;
+/// …each looked at with this margin (base pixels).
+const ZOOM_PAD: usize = 3;
+/// Above this many base pixels to look at, the darkening is wide: a failure without zooming.
+const ZOOM_MAX_BASE_PX: usize = 60_000;
+/// Device pixels a resampled edge may move without counting as ink on paper.
+const PAPER_MARGIN_DEVICE_PX: usize = 2;
+/// Ink on white paper that fails: 16 device pixels (a 4×4 dot, or a hairline 0.34 mm long at 1200 dpi).
+const LEAK_MIN_DEVICE_PX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConformanceFailureKind {
@@ -303,6 +346,35 @@ fn render_page(pdf: &Pdf, page_num: u32, scale: Option<f32>) -> Result<Raster, S
     Ok(Raster { w: pix.width() as usize, h: pix.height() as usize, rgba: pix.data_as_u8_slice().to_vec(), to_px: t.as_coeffs() })
 }
 
+/// A region of the base render (`base_scale`) rendered again `factor` times finer, images
+/// sampled without interpolation: what a high-resolution device would put on paper there.
+/// Returns (width, height, luma).
+fn render_crop(pdf: &Pdf, page_num: u32, base_scale: f32, r: Region, factor: f64) -> Result<(usize, usize, Vec<u8>), String> {
+    use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+    let pages = pdf.pages();
+    let page = pages.get(page_num as usize - 1).ok_or_else(|| format!("page {page_num} missing in the render"))?;
+    let (w, h) = (((r.w() as f64) * factor).ceil() as usize, ((r.h() as f64) * factor).ceil() as usize);
+    if w == 0 || h == 0 || w > 60_000 || h > 60_000 {
+        return Err(format!("zoom region {w}×{h} px out of range"));
+    }
+    let s = f64::from(base_scale) * factor;
+    let transform = hayro::kurbo::Affine::translate((-(r.x0 as f64) * factor, -(r.y0 as f64) * factor))
+        * hayro::kurbo::Affine::scale(s)
+        * page.initial_transform(true).to_kurbo();
+    let cache = RenderCache::new();
+    let mut ctx = RenderContext::new(w as u16, h as u16);
+    hayro::render_into(page, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut ctx, transform);
+    ctx.flush();
+    let mut pix = Pixmap::new(ctx.width(), ctx.height());
+    ctx.render_with(
+        &mut pix,
+        &mut Resources::default(),
+        RasterizerSettings { target_init: TargetInit::Clear(hayro::vello_cpu::color::palette::css::WHITE), ..Default::default() },
+    );
+    let luma = pix.data_as_u8_slice().as_chunks::<4>().0.iter().map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8).collect();
+    Ok((w, h, luma))
+}
+
 fn map_point(t: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
     (t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5])
 }
@@ -390,37 +462,6 @@ fn box_filter(src: &[u8], w: usize, h: usize, r: usize, max: bool) -> Vec<u8> {
     filter_1d(&t, w, h, r, false, max)
 }
 
-/// Low-pass for the correlation: separable box blur of radius `r` applied twice (a tent of
-/// support 4r + 1; one box alone lets ≈ 17 % of a 3 px period through, two ≈ 3 %).
-fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let once = box_blur_once(src, w, h, r);
-    box_blur_once(&once, w, h, r)
-}
-
-/// Separable box blur of radius `r`, borders clamped.
-fn box_blur_once(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
-        let mut out = vec![0f32; src.len()];
-        let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
-        let at = |o: usize, i: usize| if horizontal { o * w + i } else { i * w + o };
-        let mut acc = vec![0f32; inner + 1];
-        for o in 0..outer {
-            // prefix sums along the line
-            for i in 0..inner {
-                acc[i + 1] = acc[i] + src[at(o, i)];
-            }
-            for i in 0..inner {
-                let lo = i.saturating_sub(r);
-                let hi = (i + r + 1).min(inner);
-                out[at(o, i)] = (acc[hi] - acc[lo]) / (hi - lo) as f32;
-            }
-        }
-        out
-    };
-    let t = pass(src, true);
-    pass(&t, false)
-}
-
 fn diff_image(a: &[u8], b: &[u8], w: usize, h: usize) -> GrayDebugImage {
     GrayDebugImage { width: w as u32, height: h as u32, pixels: a.iter().zip(b).map(|(x, y)| 255 - (u32::from(x.abs_diff(*y)) * 4).min(255) as u8).collect() }
 }
@@ -480,24 +521,51 @@ fn check_non_bitmap(cx: &PageCtx<'_>, a: &Raster, b: &Raster) -> Result<(), Conf
 }
 
 /// Check 1B on the full renders. `a` = original without bitmaps, `e` = expected original,
-/// `o` = processed (lumas).
-fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: usize) -> Result<(), ConformanceError> {
-    // 1) white paper (5×5 neighbourhood) must not get dark
+/// `o` = processed (lumas). `zoom` re-renders a region at device resolution and returns how
+/// many device pixels of ink land on paper that is white in the expected original.
+fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: usize, zoom: &dyn Fn(Region) -> Result<usize, ConformanceError>) -> Result<(), ConformanceError> {
+    // 1) white paper (5×5 neighbourhood) must not get dark. At 144 dpi with interpolated images
+    //    an edge pixel can grey a little without any ink on paper (page 116 of a real book: a
+    //    DeviceGray image edge, 253 → 239): every suspect area is rendered again at device
+    //    resolution, images not interpolated, and only real ink on white paper fails.
     let e_min = box_filter(e, w, h, 2, false);
+    let mut suspects: BTreeMap<(usize, usize), Region> = BTreeMap::new();
     let mut darkened = 0usize;
-    let mut first = None;
     for i in 0..e.len() {
         if e_min[i] >= 253 && o[i] < 240 {
             darkened += 1;
-            first.get_or_insert((i % w, i / w));
+            let (x, y) = (i % w, i / w);
+            let r = suspects.entry((x / ZOOM_TILE, y / ZOOM_TILE)).or_insert(Region { x0: x, y0: y, x1: x + 1, y1: y + 1 });
+            r.x0 = r.x0.min(x);
+            r.y0 = r.y0.min(y);
+            r.x1 = r.x1.max(x + 1);
+            r.y1 = r.y1.max(y + 1);
         }
     }
-    if let Some((x, y)) = first {
-        return Err(cx.fail(
-            ConformanceFailureKind::Overlay,
-            format!("a bitmap darkens white paper (balloon / outside its clip): {darkened} px, first at px ({x}, {y})"),
-            || debug_triple(e, o, w, h),
-        ));
+    if !suspects.is_empty() {
+        let area: usize = suspects.values().map(|r| (r.w() + 2 * ZOOM_PAD) * (r.h() + 2 * ZOOM_PAD)).sum();
+        // a wide darkening is not an edge effect: no need to look closer
+        let mut leak: Option<(usize, usize, usize)> = None;
+        if area > ZOOM_MAX_BASE_PX {
+            let r = suspects.values().next().copied().unwrap_or(Region { x0: 0, y0: 0, x1: 1, y1: 1 });
+            leak = Some((darkened, r.x0, r.y0));
+        } else {
+            for r in suspects.values() {
+                let padded = Region { x0: r.x0.saturating_sub(ZOOM_PAD), y0: r.y0.saturating_sub(ZOOM_PAD), x1: (r.x1 + ZOOM_PAD).min(w), y1: (r.y1 + ZOOM_PAD).min(h) };
+                let n = zoom(padded)?;
+                if n >= LEAK_MIN_DEVICE_PX {
+                    leak = Some((n, r.x0, r.y0));
+                    break;
+                }
+            }
+        }
+        if let Some((n, x, y)) = leak {
+            return Err(cx.fail(
+                ConformanceFailureKind::Overlay,
+                format!("a bitmap darkens white paper (balloon / outside its clip): {n} device px of ink, near px ({x}, {y})"),
+                || debug_triple(e, o, w, h),
+            ));
+        }
     }
 
     // 2) dark non-bitmap artwork (text, borders) away from any bitmap must stay as it was
@@ -533,6 +601,13 @@ fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: us
         ));
     }
     Ok(())
+}
+
+/// Device pixels dark in `o` where `e` is white paper, the paper shrunk by
+/// [`PAPER_MARGIN_DEVICE_PX`] (resampled edges may move by a device pixel or two).
+fn ink_on_paper(e: &[u8], o: &[u8], w: usize, h: usize) -> usize {
+    let paper = box_filter(e, w, h, PAPER_MARGIN_DEVICE_PX, false);
+    paper.iter().zip(o).filter(|&(&p, &v)| p >= 250 && v < 128).count()
 }
 
 /// Check 2A: page-space geometry of a replaced draw.
@@ -591,65 +666,195 @@ impl Region {
 }
 
 /// Zero-mean normalized cross-correlation of `a` over `r` with `b` shifted by (dx, dy).
-fn ncc(a: &[f32], b: &[f32], (w, h): (usize, usize), r: Region, (dx, dy): (i32, i32), stride: usize) -> f64 {
-    let (mut n, mut sa, mut sb, mut saa, mut sbb, mut sab) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
-    let mut y = r.y0;
-    while y < r.y1 {
-        let by = (y as i64 + i64::from(dy)).clamp(0, h as i64 - 1) as usize;
-        let mut x = r.x0;
-        while x < r.x1 {
-            let bx = (x as i64 + i64::from(dx)).clamp(0, w as i64 - 1) as usize;
-            let va = f64::from(a[y * w + x]);
-            let vb = f64::from(b[by * w + bx]);
-            n += 1.0;
-            sa += va;
-            sb += vb;
-            saa += va * va;
-            sbb += vb * vb;
-            sab += va * vb;
-            x += stride;
-        }
-        y += stride;
-    }
+/// Zero-offset normalized cross-correlation of two equal-size grids; `None` when either is flat.
+fn grid_ncc(a: &[f32], b: &[f32]) -> Option<f64> {
+    let n = a.len() as f64;
     if n < 2.0 {
-        return 1.0;
+        return None;
     }
-    let va = saa - sa * sa / n;
-    let vb = sbb - sb * sb / n;
-    if va <= 1e-9 || vb <= 1e-9 {
-        return 0.0;
+    let (ma, mb) = (a.iter().map(|&v| f64::from(v)).sum::<f64>() / n, b.iter().map(|&v| f64::from(v)).sum::<f64>() / n);
+    let (mut sab, mut saa, mut sbb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (dx, dy) = (f64::from(x) - ma, f64::from(y) - mb);
+        sab += dx * dy;
+        saa += dx * dx;
+        sbb += dy * dy;
     }
-    (sab - sa * sb / n) / (va * vb).sqrt()
+    if saa / n <= FLAT_STD * FLAT_STD || sbb / n <= FLAT_STD * FLAT_STD {
+        return None;
+    }
+    Some(sab / (saa * sbb).sqrt())
 }
 
-/// The full renders of one page used by check 2B.
+/// The best whole-cell offset (±[`SHIFT_CELLS`], not 0) of `b` against `a` and its correlation.
+fn best_offset(a: &[f32], b: &[f32], gw: usize, gh: usize) -> Option<(i32, i32, f64)> {
+    let k = SHIFT_CELLS;
+    if gw <= 2 * k as usize + 2 || gh <= 2 * k as usize + 2 {
+        return None;
+    }
+    let (iw, ih) = (gw - 2 * k as usize, gh - 2 * k as usize);
+    let inner = |g: &[f32], dx: i32, dy: i32| -> Vec<f32> {
+        let mut v = Vec::with_capacity(iw * ih);
+        for y in 0..ih {
+            let sy = (y as i32 + k + dy) as usize;
+            for x in 0..iw {
+                v.push(g[sy * gw + (x as i32 + k + dx) as usize]);
+            }
+        }
+        v
+    };
+    let base = inner(a, 0, 0);
+    let mut best: Option<(i32, i32, f64)> = None;
+    for dy in -k..=k {
+        for dx in -k..=k {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            if let Some(v) = grid_ncc(&base, &inner(b, dx, dy)) {
+                if best.is_none_or(|b| v > b.2) {
+                    best = Some((dx, dy, v));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn grid_std(a: &[f32]) -> f64 {
+    let n = a.len().max(1) as f64;
+    let m = a.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    (a.iter().map(|&v| (f64::from(v) - m).powi(2)).sum::<f64>() / n).sqrt()
+}
+
+/// Chroma (max − min of R, G, B, 0…1) and hue (degrees) of an average colour.
+fn chroma_hue(rgb: [f32; 3]) -> (f32, f32) {
+    let [r, g, b] = rgb;
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let c = mx - mn;
+    if c <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let h = if mx == r {
+        ((g - b) / c).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / c + 2.0
+    } else {
+        (r - g) / c + 4.0
+    };
+    (c, h * 60.0)
+}
+
+fn hue_distance(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0;
+    d.min(360.0 - d)
+}
+
+/// What check 2B measured on one replaced draw (logged for every image; thresholds are
+/// calibrated on these numbers).
+#[derive(Clone, Debug, Default)]
+pub struct ImageMetrics {
+    pub page: u32,
+    /// Grid used (columns × rows) and the cell side in base render pixels.
+    pub grid: (usize, usize, usize),
+    /// Correlation of the bitmap's ink on the reduced grid (`None` when the original is flat).
+    pub ncc: Option<f64>,
+    /// Mean ink added by the bitmap (over the page without bitmaps), original and output.
+    pub ink_orig: f64,
+    pub ink_out: f64,
+    /// Worst distance of a zone (8×8 over the box) outside the band the settings allow.
+    pub worst_zone: f64,
+    /// Colour cells (coloured bitmap ink over a neutral background) and how many lost their colour.
+    pub colour_cells: usize,
+    pub colour_lost: usize,
+    /// Cells (blurred grid) whose ink vanished entirely / appeared on empty paper.
+    pub cells_lost: usize,
+    pub cells_gained: usize,
+    /// Mean absolute ink difference on the grid, in % (for the log only).
+    pub diff_pct: f64,
+}
+
+impl std::fmt::Display for ImageMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ncc = self.ncc.map_or("—".to_string(), |v| format!("{v:.3}"));
+        write!(
+            f,
+            "page {} grid {}×{} (cell {} px): NCC {ncc}, ink {:.3} → {:.3}, worst zone {:.3}, cells lost {} gained {}, colour lost {}/{}, diff {:.1} %",
+            self.page, self.grid.0, self.grid.1, self.grid.2, self.ink_orig, self.ink_out, self.worst_zone, self.cells_lost, self.cells_gained, self.colour_lost, self.colour_cells, self.diff_pct
+        )
+    }
+}
+
+/// The full renders of one page used by check 2B (RGBA).
 struct PageRenders<'a> {
     w: usize,
     h: usize,
     /// PDF user space → pixel.
     to_px: &'a [f64; 6],
-    /// Ink (1 − luma/255) of the non-bitmap page background (`orig_nb`), expected original, and output.
-    ink_nb: &'a [f32],
-    ink_orig: &'a [f32],
-    ink_out: &'a [f32],
-    /// The same, low-passed (`NCC_BLUR_RADIUS`), for the correlation.
-    smooth_orig: &'a [f32],
-    smooth_out: &'a [f32],
+    /// Page without the bitmaps (`orig_nb`), expected original, output.
+    nb: &'a [u8],
+    orig: &'a [u8],
+    out: &'a [u8],
     /// Lumas, for the debug images.
     luma_orig: &'a [u8],
     luma_out: &'a [u8],
 }
 
-/// Check 2B: visual match of one replaced draw on the interpolated renders (`ink` maps).
-fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders<'_>) -> Result<(), ConformanceError> {
-    let PageRenders { w, h, to_px: t, ink_nb, ink_orig: ia, ink_out: ib, smooth_orig: sa, smooth_out: sb, luma_orig: e, luma_out: o } = *pr;
+/// Area-averaged cells of one render over a region: mean RGB (0…1) per cell.
+fn reduce(rgba: &[u8], w: usize, r: Region, cell: usize, (gw, gh): (usize, usize)) -> Vec<[f32; 3]> {
+    let mut acc = vec![[0f32; 4]; gw * gh];
+    for y in r.y0..r.y1 {
+        let gy = (y - r.y0) / cell;
+        for x in r.x0..r.x1 {
+            let gx = (x - r.x0) / cell;
+            let p = &rgba[(y * w + x) * 4..(y * w + x) * 4 + 3];
+            let a = &mut acc[gy * gw + gx];
+            a[0] += f32::from(p[0]);
+            a[1] += f32::from(p[1]);
+            a[2] += f32::from(p[2]);
+            a[3] += 1.0;
+        }
+    }
+    acc.iter().map(|a| { let n = a[3].max(1.0) * 255.0; [a[0] / n, a[1] / n, a[2] / n] }).collect()
+}
+
+fn ink_of(rgb: [f32; 3]) -> f32 {
+    1.0 - (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+}
+
+/// 3×3 box blur of a grid, borders clamped.
+fn blur3(g: &[f32], gw: usize, gh: usize) -> Vec<f32> {
+    let mut out = vec![0f32; g.len()];
+    for y in 0..gh {
+        for x in 0..gw {
+            let (mut s, mut n) = (0f32, 0f32);
+            for yy in y.saturating_sub(1)..=(y + 1).min(gh - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(gw - 1) {
+                    s += g[yy * gw + xx];
+                    n += 1.0;
+                }
+            }
+            out[y * gw + x] = s / n;
+        }
+    }
+    out
+}
+
+/// Check 2B on the page renders, reduced by area averaging to a coarse grid over the bitmap:
+/// not pixel identity (a resampled bitmap never is), but "the bitmap is still there, readable,
+/// the right way round, with the right colour, as the settings allow". Catches polarity,
+/// mirroring, rotation, garbage, truncation, blank / solid output, a bitmap that ended up
+/// under an opaque box, and a coloured stencil printed black.
+fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders<'_>) -> Result<ImageMetrics, ConformanceError> {
+    let PageRenders { w, h, to_px: t, nb, orig, out, luma_orig: e, luma_out: o } = *pr;
     let s = cx.settings;
+    let lum = |rgba: &[u8], i: usize| (u32::from(rgba[i * 4]) * 299 + u32::from(rgba[i * 4 + 1]) * 587 + u32::from(rgba[i * 4 + 2]) * 114) / 1000;
     let (mut r, what) = if c.tiled {
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
         for y in 0..h {
             for x in 0..w {
-                let idx = y * w + x;
-                if (ia[idx] - ink_nb[idx]).abs() > 0.01 || (ib[idx] - ink_nb[idx]).abs() > 0.01 {
+                let i = y * w + x;
+                let bg = lum(nb, i);
+                if lum(orig, i).abs_diff(bg) > 2 || lum(out, i).abs_diff(bg) > 2 {
                     x0 = x0.min(x);
                     y0 = y0.min(y);
                     x1 = x1.max(x + 1);
@@ -658,7 +863,7 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
             }
         }
         if x0 >= x1 || y0 >= y1 {
-            return Ok(());
+            return Ok(ImageMetrics { page: cx.page, ..Default::default() });
         }
         (Region { x0, y0, x1, y1 }, "tiled pattern image".to_string())
     } else {
@@ -672,9 +877,6 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
         };
         (r, format!("image at ({:.1}, {:.1})–({:.1}, {:.1}) pt", placed.min_x, placed.min_y, placed.max_x, placed.max_y))
     };
-    if r.x1 <= r.x0 || r.y1 <= r.y0 {
-        return Ok(()); // outside the rendered page
-    }
     // the image border is anti-aliased in both renders: leave it out when there is room
     if r.w() >= 8 {
         r.x0 += 1;
@@ -684,140 +886,145 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
         r.y0 += 1;
         r.y1 -= 1;
     }
-    if r.w() < 2 || r.h() < 2 {
-        return Ok(());
+    if r.x1 <= r.x0 + 1 || r.y1 <= r.y0 + 1 {
+        return Ok(ImageMetrics { page: cx.page, ..Default::default() }); // outside the page or too small to judge
     }
 
-    // ── correlation ──
-    let n_all = (r.w() * r.h()) as f64;
-    let mean = (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| f64::from(sa[y * w + x])).sum::<f64>() / n_all;
-    let var = (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).map(|(x, y)| (f64::from(sa[y * w + x]) - mean).powi(2)).sum::<f64>() / n_all;
-    let mut ncc_r = r;
-    let mut active_var = var;
-    if active_var.sqrt() <= 0.015 {
-        // Sparse page (nearly all paper white): restrict NCC to the bounding box of active strokes.
-        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                let idx = y * w + x;
-                if (f64::from(sa[idx]) - mean).abs() > 0.02 || (f64::from(sb[idx]) - mean).abs() > 0.02 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x + 1);
-                    y1 = y1.max(y + 1);
-                }
-            }
+    // ── reduce: about 72 dpi, between GRID_MIN and GRID_MAX cells on the long side ──
+    let long = r.w().max(r.h());
+    let mut cell = GRID_CELL_PX;
+    if long / cell > GRID_MAX {
+        cell = long.div_ceil(GRID_MAX);
+    } else if long / cell < GRID_MIN {
+        cell = 1;
+    }
+    let (gw, gh) = (r.w().div_ceil(cell), r.h().div_ceil(cell));
+    let (c_nb, c_e, c_o) = (reduce(nb, w, r, cell, (gw, gh)), reduce(orig, w, r, cell, (gw, gh)), reduce(out, w, r, cell, (gw, gh)));
+    // ink the bitmap adds over the page without bitmaps (negative where an opaque image is
+    // lighter than what it covers): stencils over tints behave like stencils over paper
+    let d_e: Vec<f32> = c_e.iter().zip(&c_nb).map(|(&a, &b)| ink_of(a) - ink_of(b)).collect();
+    let d_o: Vec<f32> = c_o.iter().zip(&c_nb).map(|(&a, &b)| ink_of(a) - ink_of(b)).collect();
+    let (b_e, b_o) = (blur3(&d_e, gw, gh), blur3(&d_o, gw, gh));
+    let n = d_e.len() as f64;
+    let mut m = ImageMetrics {
+        page: cx.page,
+        grid: (gw, gh, cell),
+        ink_orig: d_e.iter().map(|&v| f64::from(v)).sum::<f64>() / n,
+        ink_out: d_o.iter().map(|&v| f64::from(v)).sum::<f64>() / n,
+        diff_pct: d_e.iter().zip(&d_o).map(|(&a, &b)| f64::from((a - b).abs())).sum::<f64>() / n * 100.0,
+        ..Default::default()
+    };
+    let fail = |m: &ImageMetrics, msg: String| cx.fail(ConformanceFailureKind::Image, format!("{what}: {msg} [{m}]"), || debug_triple(e, o, w, h));
+
+    // ── the band of ink the settings allow: holes, K value, DeviceGray, black lift ──
+    let holes = if s.lighten_solid_blacks { s.black_coverage.clamp(0.0, 1.0) as f32 } else { 1.0 };
+    let lift_tol = s.black_lift.max(0.0) * 0.5 + if s.adaptive_downscale { 0.04 } else { 0.0 };
+    let (r_lo, r_hi) = ((cx.ink.lo * holes).min(1.0), cx.ink.hi.max(1.0));
+    let band = |v: f32| -> (f32, f32) {
+        let (a, b) = (v * r_lo, v * r_hi);
+        (a.min(b) - lift_tol, a.max(b))
+    };
+    let outside = |orig: f32, out: f32| -> f32 {
+        let (lo, hi) = band(orig);
+        if out < lo {
+            lo - out
+        } else if out > hi {
+            out - hi
+        } else {
+            0.0
         }
-        if x0 < x1 && y0 < y1 {
-            let pad = SHIFT_RANGE as usize + 2;
-            let sub = Region {
-                x0: x0.saturating_sub(pad).max(r.x0),
-                y0: y0.saturating_sub(pad).max(r.y0),
-                x1: (x1 + pad).min(r.x1),
-                y1: (y1 + pad).min(r.y1),
-            };
-            if sub.w() >= 4 && sub.h() >= 4 {
-                let sn = (sub.w() * sub.h()) as f64;
-                let sm = (sub.y0..sub.y1).flat_map(|y| (sub.x0..sub.x1).map(move |x| (x, y))).map(|(x, y)| f64::from(sa[y * w + x])).sum::<f64>() / sn;
-                let sv = (sub.y0..sub.y1).flat_map(|y| (sub.x0..sub.x1).map(move |x| (x, y))).map(|(x, y)| (f64::from(sa[y * w + x]) - sm).powi(2)).sum::<f64>() / sn;
-                if sv.sqrt() > 0.015 {
-                    ncc_r = sub;
-                    active_var = sv;
-                }
-            }
+    };
+
+    // ── structure ──
+    let flat_orig = grid_std(&b_e) <= FLAT_STD;
+    if !flat_orig {
+        m.ncc = Some(grid_ncc(&b_e, &b_o).unwrap_or(0.0));
+        if grid_std(&b_o) <= FLAT_STD {
+            return Err(fail(&m, "the image is gone or uniform (blank, solid or unreadable)".into()));
         }
     }
-    if active_var.sqrt() > 0.015 {
-        let n = (ncc_r.w() * ncc_r.h()) as f64;
-        let stride = ((n / NCC_MAX_SAMPLES as f64).sqrt().ceil() as usize).max(1);
-        let ncc00 = ncc(sa, sb, (w, h), ncc_r, (0, 0), stride);
-        if ncc00 < 0.0 {
-            return Err(cx.fail(ConformanceFailureKind::Image, format!("{what}: inverted (NCC {ncc00:.3}), likely a wrong /Decode polarity"), || debug_triple(e, o, w, h)));
+    if let Some(v) = m.ncc {
+        if v < 0.0 {
+            return Err(fail(&m, format!("inverted (NCC {v:.3}), likely a wrong /Decode polarity")));
         }
         let strong = s.lighten_solid_blacks || s.black_lift > 0.05 || c.resize_factor > 2.5;
-        let min_ncc = if strong { 0.75 } else { 0.85 };
-        if ncc00 < min_ncc {
-            return Err(cx.fail(ConformanceFailureKind::Image, format!("{what}: does not match the original (NCC {ncc00:.3} < {min_ncc})"), || debug_triple(e, o, w, h)));
+        let min_ncc = if strong { NCC_MIN_STRONG } else { NCC_MIN };
+        if v < min_ncc {
+            return Err(fail(&m, format!("does not match the original (NCC {v:.3} < {min_ncc})")));
         }
-        let mut best = (0i32, 0i32, ncc00);
-        for dy in -SHIFT_RANGE..=SHIFT_RANGE {
-            for dx in -SHIFT_RANGE..=SHIFT_RANGE {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let v = ncc(sa, sb, (w, h), ncc_r, (dx, dy), stride);
-                if v > best.2 {
-                    best = (dx, dy, v);
-                }
+        // the draw written elsewhere than declared (2A checks the declared placement only):
+        // the reduced grids line up better with an offset of whole cells
+        if let Some((dx, dy, best)) = best_offset(&b_e, &b_o, gw, gh) {
+            if best > v + SHIFT_GAIN {
+                let pt = |c: i32| f64::from(c) * cell as f64 * 72.0 / (72.0 * f64::from(RENDER_SCALE));
+                return Err(fail(&m, format!("shifted by about ({:.1}, {:.1}) pt (NCC {best:.3} vs {v:.3} in place)", pt(dx), pt(dy))));
             }
-        }
-        if (best.0.abs() >= 2 || best.1.abs() >= 2) && best.2 > ncc00 + 0.015 {
-            return Err(cx.fail(
-                ConformanceFailureKind::Image,
-                format!("{what}: shifted by ({}, {}) px at 144 dpi (NCC {:.3} vs {ncc00:.3} in place)", best.0, best.1, best.2),
-                || debug_triple(e, o, w, h),
-            ));
         }
     }
 
-    // ── mean ink per cell (calibrated against `ink_nb` so colored backgrounds / overprint / Multiply work) ──
-    let nx = (r.w() / 4).clamp(1, 8);
-    let ny = (r.h() / 4).clamp(1, 8);
-    let holes = if s.lighten_solid_blacks { s.black_coverage.clamp(0.0, 1.0) as f32 } else { 1.0 };
-    let lift_tol = s.black_lift.max(0.0) * 0.5 + if s.adaptive_downscale { 0.08 } else { 0.0 };
-    let (k_lo, k_hi) = (cx.ink.lo, cx.ink.hi);
-    let mut excess_mae = 0f32;
-    for gy in 0..ny {
-        for gx in 0..nx {
-            let cell = Region {
-                x0: r.x0 + r.w() * gx / nx,
-                x1: r.x0 + r.w() * (gx + 1) / nx,
-                y0: r.y0 + r.h() * gy / ny,
-                y1: r.y0 + r.h() * (gy + 1) / ny,
-            };
-            let cn = (cell.w() * cell.h()).max(1) as f32;
-            let (mut so, mut sn, mut sb_bg) = (0f32, 0f32, 0f32);
-            for y in cell.y0..cell.y1 {
-                for x in cell.x0..cell.x1 {
-                    let idx = y * w + x;
-                    so += ia[idx];
-                    sn += ib[idx];
-                    sb_bg += ink_nb[idx];
-                }
+    // ── colour: coloured bitmap ink over a neutral background keeps its colour ──
+    for i in 0..d_e.len() {
+        let (ce, he) = chroma_hue(c_e[i]);
+        let (cnb, _) = chroma_hue(c_nb[i]);
+        if ce > COLOUR_MIN_CHROMA && cnb < COLOUR_NEUTRAL_BG && d_e[i] > COLOUR_MIN_INK {
+            m.colour_cells += 1;
+            let (co, ho) = chroma_hue(c_o[i]);
+            if co < ce * 0.5 || hue_distance(he, ho) > COLOUR_MAX_HUE_SHIFT {
+                m.colour_lost += 1;
             }
-            let (m_orig, m_out, m_bg) = (so / cn, sn / cn, sb_bg / cn);
-            let band_lo = m_orig * (k_lo * holes).min(1.0) - lift_tol;
-            let band_hi = (k_hi.max(1.0) * m_orig).max(m_bg);
-            let lower = band_lo - 0.09;
-            let upper = band_hi + 0.09;
-            if m_out > upper || m_out < lower {
-                return Err(cx.fail(
-                    ConformanceFailureKind::Image,
-                    format!("{what}: cell {gx},{gy} ink {m_out:.3} outside {lower:.3}…{upper:.3} (original {m_orig:.3})"),
-                    || debug_triple(e, o, w, h),
-                ));
-            }
-            let dist = if m_out < band_lo {
-                band_lo - m_out
-            } else if m_out > band_hi {
-                m_out - band_hi
-            } else {
-                0.0
-            };
-            excess_mae += dist;
         }
     }
-    let cells = (nx * ny) as f32;
-    let mae = excess_mae / cells;
-    let mae_tol = 0.06;
-    if mae > mae_tol {
-        return Err(cx.fail(
-            ConformanceFailureKind::Image,
-            format!("{what}: cell inks differ from the original (mean excess {mae:.3} > {mae_tol:.3})"),
-            || debug_triple(e, o, w, h),
-        ));
+    if m.colour_lost >= COLOUR_MIN_CELLS && m.colour_lost * 4 > m.colour_cells {
+        return Err(fail(&m, format!("the bitmap lost its colour on {} of {} coloured cells (a coloured mask printed black?)", m.colour_lost, m.colour_cells)));
     }
-    Ok(())
+    // ── overall ink ──
+    let over = outside(m.ink_orig as f32, m.ink_out as f32);
+    if over > INK_TOL_GLOBAL {
+        return Err(fail(&m, format!("overall ink {:.3} outside what the settings allow (original {:.3})", m.ink_out, m.ink_orig)));
+    }
+
+    // ── zones ──
+    let (zx, zy) = ((gw / 4).clamp(1, 8), (gh / 4).clamp(1, 8));
+    let mut zone_out = vec![0f32; zx * zy];
+    for gy in 0..zy {
+        for gx in 0..zx {
+            let (x0, x1, y0, y1) = (gw * gx / zx, gw * (gx + 1) / zx, gh * gy / zy, gh * (gy + 1) / zy);
+            let (mut se, mut so, mut k) = (0f32, 0f32, 0f32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    se += d_e[y * gw + x];
+                    so += d_o[y * gw + x];
+                    k += 1.0;
+                }
+            }
+            zone_out[gy * zx + gx] = outside(se / k.max(1.0), so / k.max(1.0));
+        }
+    }
+    m.worst_zone = zone_out.iter().cloned().fold(0.0, f32::max).into();
+    let adjacent_bad = (0..zy).any(|y| {
+        (0..zx).any(|x| {
+            let v = zone_out[y * zx + x];
+            v > ZONE_TOL_PAIR && ((x + 1 < zx && zone_out[y * zx + x + 1] > ZONE_TOL_PAIR) || (y + 1 < zy && zone_out[(y + 1) * zx + x] > ZONE_TOL_PAIR))
+        })
+    });
+    if m.worst_zone > f64::from(ZONE_TOL_ONE) || adjacent_bad {
+        return Err(fail(&m, format!("part of the image is missing, covered or changed (worst zone {:.3})", m.worst_zone)));
+    }
+
+    // ── cells where the ink vanished or appeared entirely (no resample or screen does that) ──
+    for (&ve, &vo) in b_e.iter().zip(&b_o) {
+        if ve > CELL_INKED && vo < CELL_EMPTY {
+            m.cells_lost += 1;
+        } else if ve < CELL_EMPTY && vo > CELL_INKED {
+            m.cells_gained += 1;
+        }
+    }
+    let cells_max = CELLS_CHANGED_MIN.max((n * CELLS_CHANGED_FRACTION) as usize);
+    if m.cells_lost >= cells_max || m.cells_gained >= cells_max {
+        return Err(fail(&m, format!("ink vanished on {} cells / appeared on {} cells (covered, cut or misplaced?)", m.cells_lost, m.cells_gained)));
+    }
+
+    Ok(m)
 }
 
 struct Docs {
@@ -827,7 +1034,7 @@ struct Docs {
     out: Pdf,
 }
 
-fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageCtx<'_>, cancel: &AtomicBool) -> Result<(), ConformanceError> {
+fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageCtx<'_>, cancel: &AtomicBool) -> Result<Vec<ImageMetrics>, ConformanceError> {
     let cancelled = || if cancel.load(Ordering::Relaxed) { Err(ConformanceError::Cancelled) } else { Ok(()) };
     let scale = {
         let pages = docs.out.pages();
@@ -846,14 +1053,11 @@ fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageC
 
     // ── 1B ──
     let a_l = a.luma();
-    drop(a);
     let e_r = render(&docs.orig_exp)?;
     let (ew, eh, t, e) = (e_r.w, e_r.h, e_r.to_px, e_r.luma());
-    drop(e_r);
     cancelled()?;
     let o_r = render(&docs.out)?;
     let (ow, oh, o) = (o_r.w, o_r.h, o_r.luma());
-    drop(o_r);
     if (ew, eh) != (ow, oh) || (ew, eh) != (a_l.len() / eh.max(1), eh) {
         return Err(cx.fail(ConformanceFailureKind::Overlay, "page size changed".into(), empty_debug));
     }
@@ -862,19 +1066,19 @@ fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageC
     for c in checks {
         check_geometry(cx, c, &e, &o, w, h)?;
     }
-    check_overlay(cx, &a_l, &e, &o, w, h)?;
+    let factor = f64::from(ZOOM_DPI) / (72.0 * f64::from(scale));
+    let zoom = |r: Region| -> Result<usize, ConformanceError> {
+        cancelled()?;
+        let (zw, zh, ze) = render_crop(&docs.orig_exp, page, scale, r, factor).map_err(ConformanceError::Internal)?;
+        let (_, _, zo) = render_crop(&docs.out, page, scale, r, factor).map_err(ConformanceError::Internal)?;
+        Ok(ink_on_paper(&ze, &zo, zw, zh))
+    };
+    check_overlay(cx, &a_l, &e, &o, w, h, &zoom)?;
     cancelled()?;
 
     // ── 2B ──
-    if checks.is_empty() {
-        return Ok(());
-    }
-    let ink = |l: &[u8]| l.iter().map(|&v| 1.0 - f32::from(v) / 255.0).collect::<Vec<f32>>();
-    let ink_nb = ink(&a_l);
-    drop(a_l);
-    let (ia, ib) = (ink(&e), ink(&o));
-    let (sa, sb) = (box_blur(&ia, w, h, NCC_BLUR_RADIUS), box_blur(&ib, w, h, NCC_BLUR_RADIUS));
-    let pr = PageRenders { w, h, to_px: &t, ink_nb: &ink_nb, ink_orig: &ia, ink_out: &ib, smooth_orig: &sa, smooth_out: &sb, luma_orig: &e, luma_out: &o };
+    let pr = PageRenders { w, h, to_px: &t, nb: &a.rgba, orig: &e_r.rgba, out: &o_r.rgba, luma_orig: &e, luma_out: &o };
+    let mut metrics = Vec::new();
     let mut checked_tiled = false;
     for c in checks {
         if c.tiled {
@@ -884,9 +1088,9 @@ fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageC
             checked_tiled = true;
         }
         cancelled()?;
-        check_image_visual(cx, c, &pr)?;
+        metrics.push(check_image_visual(cx, c, &pr)?);
     }
-    Ok(())
+    Ok(metrics)
 }
 
 /// Renders and compares every modified page; returns how many pages were verified.
@@ -905,10 +1109,9 @@ pub fn verify_modified_pages(
     verify_modified_pages_owned(orig_doc.clone(), out_doc, plan, settings, capture_debug, cancel, progress)
 }
 
-/// Like [`verify_modified_pages`], taking ownership of `orig_doc` so it can be stripped of
-/// unverified pages and dropped before `out_doc` is serialized (lowers peak RAM on large books).
+/// Like [`verify_modified_pages_report`], returning only how many pages were verified.
 pub fn verify_modified_pages_owned(
-    mut orig_doc: Document,
+    orig_doc: Document,
     out_doc: &Document,
     plan: &ConformancePlan,
     settings: &Settings,
@@ -916,12 +1119,27 @@ pub fn verify_modified_pages_owned(
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<usize, ConformanceError> {
+    verify_modified_pages_report(orig_doc, out_doc, plan, settings, capture_debug, cancel, progress).map(|(n, _)| n)
+}
+
+/// Like [`verify_modified_pages`], taking ownership of `orig_doc` so it can be stripped of
+/// unverified pages and dropped before `out_doc` is serialized (lowers peak RAM on large books).
+/// Returns the pages verified and what check 2B measured on each replaced draw (page order).
+pub fn verify_modified_pages_report(
+    mut orig_doc: Document,
+    out_doc: &Document,
+    plan: &ConformancePlan,
+    settings: &Settings,
+    capture_debug: bool,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(usize, Vec<ImageMetrics>), ConformanceError> {
     let mut pages = plan.modified_pages.clone();
     pages.sort_unstable();
     pages.dedup();
     pages.retain(|&p| p > 0);
     if pages.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let cancelled = || if cancel.load(Ordering::Relaxed) { Err(ConformanceError::Cancelled) } else { Ok(()) };
     let page_count = out_doc.get_pages().len() as u32;
@@ -963,6 +1181,7 @@ pub fn verify_modified_pages_owned(
     let done = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let failures: Mutex<Vec<ConformanceError>> = Mutex::new(Vec::new());
+    let all_metrics: Mutex<Vec<ImageMetrics>> = Mutex::new(Vec::new());
     let max_page_px = pages
         .iter()
         .filter_map(|&p| docs.out.pages().get(p as usize - 1))
@@ -986,7 +1205,8 @@ pub fn verify_modified_pages_owned(
             let cx = PageCtx { page, capture_debug, settings, ink };
             let checks = by_page.get(&page).unwrap_or(&empty);
             match check_page(&docs, page, checks, &cx, cancel) {
-                Ok(()) => {
+                Ok(m) => {
+                    all_metrics.lock().unwrap_or_else(|p| p.into_inner()).extend(m);
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     progress(n, total);
                 }
@@ -1008,7 +1228,9 @@ pub fn verify_modified_pages_owned(
         });
         return Err(failures.remove(0));
     }
-    Ok(done.into_inner())
+    let mut metrics = all_metrics.into_inner().unwrap_or_else(|p| p.into_inner());
+    metrics.sort_by_key(|m| m.page);
+    Ok((done.into_inner(), metrics))
 }
 
 #[cfg(test)]
@@ -1184,6 +1406,23 @@ mod tests {
     }
 
     #[test]
+    fn hairline_of_bitmap_inside_balloon_is_an_overlay_failure() {
+        let (orig, page, im) = original();
+        // two device pixels (0.12 pt at 1200 dpi) of the bitmap leaking into the white balloon
+        let (out, new_im) = processed(&orig, page, ORIG_CTM, pattern(false), "", "q 20 0 0 0.12 320 345 cm /JBJ_Im0_1 Do Q", BALLOON);
+        assert_eq!(kind(run(&orig, im, &out, new_im, ORIG_CTM)), ConformanceFailureKind::Overlay);
+    }
+
+    #[test]
+    fn edge_moved_by_one_device_pixel_passes() {
+        // resampled placement may move an edge by a device pixel next to white paper
+        let (orig, page, im) = original();
+        let ctm = [128.0, 0.0, 0.0, 128.0, 100.06, 99.94];
+        let (out, new_im) = processed(&orig, page, ctm, pattern(false), "", "", BALLOON);
+        assert_eq!(run(&orig, im, &out, new_im, ctm).unwrap(), 1);
+    }
+
+    #[test]
     fn shifted_image_is_an_image_failure() {
         let (orig, page, im) = original();
         // 1 pt = 2 px at 144 dpi: too little for the paper rule, caught by the correlation
@@ -1242,14 +1481,20 @@ mod tests {
             }
         }
         let ib: Vec<f32> = (0..w * h).map(|i| ib_of(&ia, i % w, i / w)).collect();
+        let s2 = s;
+        let c = ReplacedImageCheck { page: 1, orig_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], target_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], rotation: 0.0, page_res_x: 600.0, page_res_y: 600.0, resize_factor: 1.0, tiled: false };
+        synthetic_visual(&ia, &ib, w, h, &c, s2)
+    }
+
+    /// Ink maps (0 = paper, 1 = black) → gray RGBA renders over white paper, then check 2B.
+    fn synthetic_visual(ia: &[f32], ib: &[f32], w: usize, h: usize, c: &ReplacedImageCheck, s: &Settings) -> Result<(), ConformanceError> {
+        let rgba = |v: &[f32]| v.iter().flat_map(|x| { let l = ((1.0 - x) * 255.0) as u8; [l, l, l, 255] }).collect::<Vec<u8>>();
         let lum = |v: &[f32]| v.iter().map(|x| ((1.0 - x) * 255.0) as u8).collect::<Vec<u8>>();
         let cx = PageCtx { page: 1, capture_debug: false, settings: s, ink: ink_range(s) };
-        let c = ReplacedImageCheck { page: 1, orig_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], target_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], rotation: 0.0, page_res_x: 600.0, page_res_y: 600.0, resize_factor: 1.0, tiled: false };
-        let bg = vec![0f32; w * h];
-        let (la, lb) = (lum(&ia), lum(&ib));
-        let (sa, sb) = (box_blur(&ia, w, h, NCC_BLUR_RADIUS), box_blur(&ib, w, h, NCC_BLUR_RADIUS));
-        let pr = PageRenders { w, h, to_px: &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink_nb: &bg, ink_orig: &ia, ink_out: &ib, smooth_orig: &sa, smooth_out: &sb, luma_orig: &la, luma_out: &lb };
-        check_image_visual(&cx, &c, &pr)
+        let (ra, rb, bg) = (rgba(ia), rgba(ib), vec![255u8; w * h * 4]);
+        let (la, lb) = (lum(ia), lum(ib));
+        let pr = PageRenders { w, h, to_px: &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], nb: &bg, orig: &ra, out: &rb, luma_orig: &la, luma_out: &lb };
+        check_image_visual(&cx, c, &pr).map(|_| ())
     }
 
     fn detail(r: Result<(), ConformanceError>) -> String {
@@ -1268,7 +1513,7 @@ mod tests {
         let w = 100usize;
         assert!(visual(|a, x, y| a[y * w + x], &s).is_ok());
         assert!(detail(visual(|a, x, y| if (20..70).contains(&x) && (20..70).contains(&y) { 1.0 - a[y * w + x] } else { 0.0 }, &s)).contains("inverted"));
-        // a sharp pattern moved by 3 px no longer matches; a smooth one is found shifted
+        // moved by 3 px inside its box: a sharp pattern no longer matches, a smooth one is found shifted
         assert!(detail(visual(|a, x, y| a[y * w + x.saturating_sub(3)], &s)).contains("match"));
         assert!(detail(visual_with(true, |a, x, y| a[y * w + x.saturating_sub(3)], &s)).contains("shifted"));
         assert!(visual_with(true, |a, x, y| a[y * w + x], &s).is_ok());
@@ -1348,14 +1593,8 @@ mod tests {
                 ib[y * w + x] = 1.0;
             }
         }
-        let bg = vec![0f32; w * h];
-        let lum = |v: &[f32]| v.iter().map(|x| ((1.0 - x) * 255.0) as u8).collect::<Vec<u8>>();
         let s = Settings::default();
-        let cx = PageCtx { page: 1, capture_debug: false, settings: &s, ink: ink_range(&s) };
         let c = ReplacedImageCheck { page: 1, orig_ctm: [200.0, 0.0, 0.0, 200.0, 0.0, 0.0], target_ctm: [200.0, 0.0, 0.0, 200.0, 0.0, 0.0], rotation: 0.0, page_res_x: 600.0, page_res_y: 600.0, resize_factor: 1.0, tiled: false };
-        let (la, lb) = (lum(&ia), lum(&ib));
-        let (sa, sb) = (box_blur(&ia, w, h, NCC_BLUR_RADIUS), box_blur(&ib, w, h, NCC_BLUR_RADIUS));
-        let pr = PageRenders { w, h, to_px: &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink_nb: &bg, ink_orig: &ia, ink_out: &ib, smooth_orig: &sa, smooth_out: &sb, luma_orig: &la, luma_out: &lb };
-        assert!(matches!(check_image_visual(&cx, &c, &pr), Err(ConformanceError::Failed(f)) if f.kind == ConformanceFailureKind::Image));
+        assert!(matches!(synthetic_visual(&ia, &ib, w, h, &c, &s), Err(ConformanceError::Failed(f)) if f.kind == ConformanceFailureKind::Image));
     }
 }

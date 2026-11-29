@@ -197,7 +197,13 @@ pub fn rewrite_content_counted_with_doc(
     for e in edits {
         match &e.kind {
             EditKind::SwapPattern { new_name } => {
-                pat_edits.insert(&e.name, new_name);
+                // one owner stream picks one variant per pattern name (pattern space does not
+                // depend on the CTM at `scn`); two different targets for one name cannot be written
+                if let Some(prev) = pat_edits.insert(&e.name, new_name) {
+                    if prev != new_name.as_str() {
+                        return Err(format!("pattern /{} needs two different variants in one content stream", e.name));
+                    }
+                }
             }
             _ => {
                 by_key.insert((e.name.clone(), e.occurrence), e);
@@ -205,6 +211,7 @@ pub fn rewrite_content_counted_with_doc(
         }
     }
     let mut seen: HashMap<String, u32> = HashMap::new();
+    let mut raw_of: HashMap<String, Vec<u8>> = HashMap::new();
     let mut applied = 0usize;
     let mut applied_pats: HashSet<String> = HashSet::new();
     let mut stats = RewriteStats::default();
@@ -248,6 +255,13 @@ pub fn rewrite_content_counted_with_doc(
         }
         let (Some(raw_name), Some(&name_start)) = (do_name(op), op.operand_starts.last()) else { continue };
         let name = String::from_utf8_lossy(&raw_name).into_owned();
+        // names are matched as text: two non-UTF-8 names that read the same would be confused
+        if std::str::from_utf8(&raw_name).is_err() {
+            let first = raw_of.entry(name.clone()).or_insert_with(|| raw_name.clone());
+            if *first != raw_name && edits.iter().any(|e| e.name == name) {
+                return Err(format!("two different XObject names read as /{name}: not rewritten"));
+            }
+        }
         let occ = seen.entry(name.clone()).or_insert(0);
         let key = (name, *occ);
         *occ += 1;
@@ -256,11 +270,19 @@ pub fn rewrite_content_counted_with_doc(
         let original = &content[name_start..op.end];
         let replacement: Option<String> = match &edit.kind {
             EditKind::Remove => Some(String::new()),
-            EditKind::Fill(change) => color::fill_ops(&fill, *change).map(|fill_ops| {
-                stats.count_fill(*change);
-                let set: Vec<String> = fill_ops.iter().map(content::op_text).collect();
-                format!("q {} {} Q", set.join(" "), String::from_utf8_lossy(original))
-            }),
+            EditKind::Fill(change) => {
+                if let Some(fill_ops) = color::fill_ops(&fill, *change) {
+                    stats.count_fill(*change);
+                    let set: Vec<String> = fill_ops.iter().map(content::op_text).collect();
+                    // the original `/Name Do` bytes are kept verbatim (names need not be UTF-8)
+                    out.extend_from_slice(&content[cursor..name_start]);
+                    out.extend_from_slice(format!(" q {} ", set.join(" ")).as_bytes());
+                    out.extend_from_slice(original);
+                    out.extend_from_slice(b" Q ");
+                    cursor = op.end;
+                }
+                None
+            }
             EditKind::SwapName { new_name } => Some(format!("{} Do", content::encode_name(new_name.as_bytes()))),
             EditKind::SwapPattern { .. } => unreachable!(),
             EditKind::Replace { new_name, local, under, mask_fill, fill: fill_change } => {
@@ -1334,6 +1356,27 @@ mod tests {
         let doc = Document::with_version("1.5");
         let back = super::super::extract::bitmap(&doc, &s, None, false).unwrap();
         assert_eq!(back.data, bm.data);
+    }
+
+    #[test]
+    fn pattern_swaps_every_pick_and_rejects_two_targets() {
+        let content = b"/Pattern cs /P scn 0 0 9 9 re f /P scn 1 1 5 5 re f".to_vec();
+        let swap = |to: &str| Edit { name: "P".into(), occurrence: 0, kind: EditKind::SwapPattern { new_name: to.into() } };
+        let out = String::from_utf8(rewrite_content(&content, &[swap("JBJ_P1")]).unwrap()).unwrap();
+        assert_eq!(out.matches("/JBJ_P1 scn").count(), 2, "{out}");
+        assert!(rewrite_content(&content, &[swap("JBJ_P1"), swap("JBJ_P2")]).is_err());
+    }
+
+    #[test]
+    fn stencil_fill_keeps_non_utf8_name_bytes() {
+        let content = b"/Im#FE Do".to_vec();
+        let name = String::from_utf8_lossy(&[b'I', b'm', 0xFE]).into_owned();
+        let edits = vec![Edit { name: name.clone(), occurrence: 0, kind: EditKind::Fill(FillChange::Recolor(0.7)) }];
+        let out = rewrite_content(&content, &edits).unwrap();
+        assert!(out.windows(9).any(|w| w == b"/Im#FE Do"), "{}", String::from_utf8_lossy(&out));
+        // two distinct names that read the same as text: refused, not guessed
+        let two = b"/Im#FE Do /Im#FF Do".to_vec();
+        assert!(rewrite_content(&two, &edits).is_err());
     }
 
     #[test]
