@@ -112,6 +112,7 @@ pub struct RiskMaps {
 pub struct ResizeOutput {
     pub bitmap: Bitmap,
     pub risk: RiskMaps,
+    pub copydot_fallback: bool,
 }
 
 // ── 16-bit ↔ float ──────────────────────────────────────────────────────
@@ -186,7 +187,9 @@ pub fn resize_cancellable(src: &Bitmap, dst_w: u32, dst_h: u32, p: &Params, canc
             return None;
         }
         // ratio outside the numeric range of the filter: the default engine does it
-        return resize_cancellable(src, dst_w, dst_h, &Params { algorithm: Algorithm::Mitchell, ..p.clone() }, cancel);
+        let mut out = resize_cancellable(src, dst_w, dst_h, &Params { algorithm: Algorithm::Mitchell, ..p.clone() }, cancel)?;
+        out.copydot_fallback = true;
+        return Some(out);
     }
 
     let ratio = (sw as f32 / dw as f32).max(sh as f32 / dh as f32);
@@ -251,7 +254,7 @@ pub fn resize_cancellable(src: &Bitmap, dst_w: u32, dst_h: u32, p: &Params, canc
         DitherMode::Decorr3 => dither_decorr3(&img, w, h, p.threshold_jitter, p.jitter_seed, dither_block),
         DitherMode::BlueNoise => dither_blue_noise(&img, w, h, p.jitter_seed),
     };
-    Some(ResizeOutput { bitmap: Bitmap::from_bools(&bm, w as u32, h as u32, photometric), risk })
+    Some(ResizeOutput { bitmap: Bitmap::from_bools(&bm, w as u32, h as u32, photometric), risk, copydot_fallback: false })
 }
 
 fn unpack_u16(src: &Bitmap) -> Vec<u16> {
@@ -338,7 +341,7 @@ fn resize_copydot(src: &Bitmap, dw: usize, dh: usize, p: &Params, cancel: &Atomi
     for row in data.chunks_mut(ostride) {
         row[ostride - 1] &= opad;
     }
-    Some(ResizeOutput { bitmap: Bitmap { width: dw as u32, height: dh as u32, photometric, data }, risk: RiskMaps::default() })
+    Some(ResizeOutput { bitmap: Bitmap { width: dw as u32, height: dh as u32, photometric, data }, risk: RiskMaps::default(), copydot_fallback: false })
 }
 
 // ── Resize ──────────────────────────────────────────────────────────────

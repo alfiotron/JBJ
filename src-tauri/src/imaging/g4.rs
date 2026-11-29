@@ -89,10 +89,16 @@ fn run_codes(t: &Tables, black: bool, mut n: u32, mut emit: impl FnMut(Code)) {
     emit(table[n as usize]);
 }
 
-fn run_bits(t: &Tables, black: bool, n: u32) -> u32 {
-    let mut bits = 0;
-    run_codes(t, black, n, |c| bits += c.len);
-    bits
+fn run_bits(t: &Tables, black: bool, mut n: u32) -> u32 {
+    let table = if black { &t.black } else { &t.white };
+    let mut bits = (n / 2560) * t.extended[12].len;
+    n %= 2560;
+    if n >= 64 {
+        let m = n / 64; // 1…39
+        bits += if m <= 27 { table[63 + m as usize].len } else { t.extended[m as usize - 28].len };
+        n -= m * 64;
+    }
+    bits + table[n as usize].len
 }
 
 struct BitWriter {
@@ -167,7 +173,7 @@ struct RowBuffers {
     /// Index in `cand` of each coding / reference change.
     coding_at: Vec<usize>,
     reference_at: Vec<usize>,
-    cost: Vec<u32>,
+    cost: Vec<u64>,
     back: Vec<(usize, Step)>,
     steps: Vec<Step>,
 }
@@ -204,7 +210,7 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
     // index in `cand` of the k-th change of a line, or of the end of the row
     let at = |list: &[usize], k: usize| list.get(k).copied().unwrap_or(end);
     cost.clear();
-    cost.resize(n, u32::MAX);
+    cost.resize(n, u64::MAX);
     back.clear();
     back.resize(n, (0, Step::Pass));
     cost[0] = 0;
@@ -218,7 +224,7 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
         while jr < reference.len() && i64::from(reference[jr]) <= a0 {
             jr += 1;
         }
-        if cost[i] == u32::MAX || a0 >= i64::from(width) {
+        if cost[i] == u64::MAX || a0 >= i64::from(width) {
             continue;
         }
         // colour of a0: one flip per coding change at or before it (the row starts white)
@@ -234,7 +240,7 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
         let b2 = reference.get(j + 1).copied().unwrap_or(width);
         let base = cost[i];
         let mut relax = |k: usize, bits: u32, step: Step| {
-            let c = base + bits;
+            let c = base + u64::from(bits);
             if c < cost[k] {
                 cost[k] = c;
                 back[k] = (i, step);
@@ -252,6 +258,7 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
         let bits = HORIZONTAL.len + run_bits(t, black, r1) + run_bits(t, !black, r2);
         relax(at(coding_at, ia + 1), bits, Step::Horizontal(r1, r2, black));
     }
+    assert!(cost[n - 1] < u64::MAX, "unreachable end of row in G4 encoder");
     let steps = &mut buf.steps;
     steps.clear();
     let mut k = n - 1;
@@ -275,10 +282,17 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
 
 /// Encodes the bitmap as CCITT G4 (K −1), ending with EOFB.
 pub fn encode(bm: &Bitmap) -> Vec<u8> {
+    let mut w = BitWriter { out: Vec::with_capacity(bm.data.len() / 10), acc: 0, n: 0 };
+    if bm.width == 0 || bm.height == 0 {
+        w.put(EOL);
+        w.put(EOL);
+        return w.finish();
+    }
     let t = tables();
     let width = bm.width;
     let bpr = Bitmap::bytes_per_row(bm.width);
-    let mut w = BitWriter { out: Vec::with_capacity(bm.data.len() / 10), acc: 0, n: 0 };
+    let need = bpr.checked_mul(bm.height as usize).expect("bitmap size overflow");
+    assert!(bm.data.len() >= need, "bitmap buffer shorter than dimensions: {} < {need}", bm.data.len());
     let mut reference: Vec<u32> = Vec::new(); // imaginary all-white line above the first
     let mut coding: Vec<u32> = Vec::new();
     let mut buf = RowBuffers::default();
@@ -365,5 +379,35 @@ mod tests {
         // an all-white image is one V0 per row plus EOFB (24 bits)
         let enc = encode(&Bitmap::blank(100, 80, 1));
         assert_eq!(enc.len(), (80 + 24usize).div_ceil(8));
+    }
+
+    #[test]
+    fn run_bits_matches_emitted_code_lengths() {
+        let t = tables();
+        for black in [false, true] {
+            for n in 0..=6000u32 {
+                let mut exact = 0u32;
+                run_codes(t, black, n, |c| exact += c.len);
+                assert_eq!(run_bits(t, black, n), exact, "black={black} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips_long_horizontal_runs_after_alternating_reference() {
+        for &w in &[2559u32, 2560, 2561, 5119, 5120, 5121] {
+            // Row 0: alternating pixels -> Row 1: all white -> Row 2: alternating -> Row 3: all black
+            let mut bm = Bitmap::blank(w, 4, 1);
+            for x in (0..w).step_by(2) {
+                bm.set_black(x, 0, true);
+                bm.set_black(x, 2, true);
+            }
+            for x in 0..w {
+                bm.set_black(x, 3, true);
+            }
+            round_trip(&bm);
+        }
+        let zero = encode(&Bitmap::blank(0, 0, 1));
+        assert_eq!(zero, vec![0x00, 0x10, 0x01]);
     }
 }

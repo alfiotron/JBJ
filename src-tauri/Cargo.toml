@@ -1,9 +1,9 @@
 [package]
 name = "jbj"
-version = "0.2.18"
+version = "0.2.24"
 description = "JBJ — PDF bitmap resampler"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.92"
 
 [lib]
 name = "jbj_lib"
@@ -23,6 +23,18 @@ lopdf = { version = "0.47", default-features = false }
 rayon = "1.12"
 fax = "0.3"
 flate2 = "1"
+hayro = { version = "0.9", features = ["embed-fonts"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[lints.clippy]
+# rust-version 1.92 (needed by hayro) turns on this lint for code written against the old
+# 1.80 floor (`x % n == 0` in the imaging modules); to be cleaned up separately
+manual_is_multiple_of = "allow"
 
 [dev-dependencies]
 # golden hashes of the Copydot resampler

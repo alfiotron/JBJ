@@ -8,7 +8,7 @@ export type Action = "remove" | "resize" | "lightenOnly" | "deviceGrayOnly";
 export interface PlacedImage {
   page: number;
   objectName: string;
-  ownerType: "page" | "form" | "transparencyGroup";
+  ownerType: "page" | "form" | "transparencyGroup" | "pattern";
   pixelWidth: number;
   pixelHeight: number;
   bits: number;
@@ -23,6 +23,8 @@ export interface PlacedImage {
   resizeH: number;
   action: Action;
   unsupported: string | null;
+  pageUntouched: boolean;
+  overprintSkippedDg: boolean;
 }
 
 export interface ScanResult {
@@ -34,7 +36,12 @@ export interface ScanResult {
   images: PlacedImage[];
   counts: { remove: number; resize: number; lightenOnly: number; deviceGrayOnly: number };
   unsupported: number;
-  unreadablePages: number[];
+  untouchedPages: number[];
+  untouchedFormats: string[];
+  overprintSkippedDg: number;
+  inlineImages: number;
+  specialBitmaps: number;
+  hasSignature: boolean;
 }
 
 export interface Analysis {
@@ -50,9 +57,9 @@ export function scanSignature(s: Settings): string {
   return JSON.stringify([p?.x, p?.y, s.enableResize, s.enableRemoveStrips, s.grayscale, s.lightenSolidBlacks && s.blackCoverage < 1.0, s.rewriteBlack && s.maskBlackLevel < 0.99, s.deviceGray]);
 }
 
-/** Images that will really be processed (not removed, not unsupported). */
+/** Images that will really be processed (not removed, not unsupported, not on an untouched page). */
 export function toProcess(a: Analysis): number {
-  return a.scan.images.filter((i) => i.action !== "remove" && !i.unsupported).length;
+  return a.scan.images.filter((i) => !i.pageUntouched && i.action !== "remove" && !i.unsupported).length;
 }
 
 export async function analyze(path: string, settings: Settings, onPage: (page: number, total: number) => void): Promise<Analysis> {
@@ -87,17 +94,19 @@ async function previewAnalysis(path: string, s: Settings, onPage: (p: number, t:
       filters: [i % 29 === 3 ? "JBIG2Decode" : "CCITTFaxDecode"], bitmap: true, resX: 1200, resY: 1200, rotation: 0,
       resizeW: Math.round((w / 1200) * printer.x), resizeH: Math.round((hh / 1200) * printer.y),
       action: outside ? "remove" : "resize", unsupported: i % 29 === 3 && !outside ? "JBIG2Decode" : null,
+      pageUntouched: i % 29 === 3 && !outside, overprintSkippedDg: false,
     });
   }
   const remove = images.filter((i) => i.action === "remove").length;
+  const untouchedPages = images.filter((i) => i.pageUntouched).map((i) => i.page);
   return {
     path,
     fileSize: pages * 260_000,
     printer,
     scan: {
       pages, imagesSeen: pages + 12, bitmapsSeen: pages + 4, grayscaleSeen: 8, alreadyOk: 4, images,
-      counts: { remove, resize: images.length - remove, lightenOnly: 0, deviceGrayOnly: 0 },
-      unsupported: images.filter((i) => i.unsupported).length, unreadablePages: [],
+      counts: { remove, resize: images.filter((i) => !i.pageUntouched && i.action === "resize").length, lightenOnly: 0, deviceGrayOnly: 0 },
+      unsupported: untouchedPages.length, untouchedPages, untouchedFormats: untouchedPages.length ? ["JBIG2Decode"] : [], overprintSkippedDg: 0, inlineImages: 0, specialBitmaps: 0, hasSignature: false,
     },
   };
 }

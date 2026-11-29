@@ -40,8 +40,24 @@ fn main() {
         "to resize {}  remove {}  lighten-only {}  devicegray-only {}  already ok {}  unsupported {}",
         r.counts.resize, r.counts.remove, r.counts.lighten_only, r.counts.device_gray_only, r.already_ok, r.unsupported
     );
-    if !r.unreadable_pages.is_empty() {
-        println!("unreadable pages: {:?}", r.unreadable_pages);
+    if !r.untouched_pages.is_empty() {
+        println!(
+            "untouched pages (unsupported 1-bit {}): {:?}",
+            r.untouched_formats.join(", "),
+            r.untouched_pages
+        );
+    }
+    if r.overprint_skipped_dg > 0 {
+        println!("overprint skipped DeviceGray: {}", r.overprint_skipped_dg);
+    }
+    if r.inline_images > 0 {
+        println!("inline images (left untouched): {}", r.inline_images);
+    }
+    if r.special_bitmaps > 0 {
+        println!("special-context bitmaps left untouched (Type 3 / SMask / Annots): {}", r.special_bitmaps);
+    }
+    if r.has_signature {
+        println!("WARNING: PDF contains a digital signature (processed copy will be unsigned)");
     }
     println!("{:>5} {:<14} {:>11} {:>17} {:>11} {:>7} {:<16} {:<12} action", "page", "image", "pixels", "dpi", "target", "rot", "colorspace", "filter");
     for i in &r.images {

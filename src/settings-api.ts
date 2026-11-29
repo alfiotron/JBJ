@@ -37,6 +37,7 @@ export interface Settings {
   maskBlackLevel: number;
   rewriteBlack: boolean;
   deviceGray: boolean;
+  conformanceCheck: boolean;
   debug: boolean;
 }
 
@@ -79,6 +80,7 @@ const DEFAULTS: Settings = {
   maskBlackLevel: 1,
   rewriteBlack: false,
   deviceGray: false,
+  conformanceCheck: false,
   debug: false,
 };
 const previewListeners = new Set<(s: Settings) => void>();

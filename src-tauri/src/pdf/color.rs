@@ -56,7 +56,7 @@ pub fn recolor_indexed_black_with_resources(
     for i in 0..=hival as usize {
         let e = &mut new[i * n..i * n + n];
         match (base.as_str(), n) {
-            ("Separation", 1) => {
+            ("Separation:Black", 1) => {
                 if e[0] == 255 {
                     e[0] = to255(level);
                     changed = true;
@@ -123,13 +123,15 @@ pub enum Space {
     Other,
 }
 
-/// The non-stroking fill in force: colour space, last operator and its numeric operands.
+/// The non-stroking fill in force: colour space, last operator, its numeric operands, and overprint state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fill {
     pub space: Space,
     /// None: nothing set yet (PDF default: DeviceGray black).
     pub op: Option<String>,
     pub values: Vec<f64>,
+    /// Effective non-stroking overprint (`/op`, else `/OP` per ISO 32000-1 Table 58).
+    pub overprint: bool,
 }
 
 impl Fill {
@@ -154,6 +156,28 @@ fn num(o: &Object) -> Option<f64> {
         Object::Real(r) => Some(*r as f64),
         _ => None,
     }
+}
+
+fn deref<'a>(doc: &'a Document, o: &'a Object) -> &'a Object {
+    doc.dereference(o).map(|(_, x)| x).unwrap_or(o)
+}
+
+/// Non-stroking overprint specified by ExtGState `gs_name`: `/op`, else `/OP` if `/op` is omitted.
+pub fn extgstate_overprint(doc: &Document, gs_name: &[u8], resources: Option<&Dictionary>) -> Option<bool> {
+    let res = resources?;
+    let gs_dict = deref(doc, res.get(b"ExtGState").ok()?).as_dict().ok()?;
+    let entry = deref(doc, gs_dict.get(gs_name).ok()?).as_dict().ok()?;
+    if let Ok(op) = entry.get(b"op") {
+        if let Ok(b) = deref(doc, op).as_bool() {
+            return Some(b);
+        }
+    }
+    if let Ok(op_stroke) = entry.get(b"OP") {
+        if let Ok(b) = deref(doc, op_stroke).as_bool() {
+            return Some(b);
+        }
+    }
+    None
 }
 
 /// Space of a built-in colour space name (anything else: `Other`).
@@ -206,9 +230,57 @@ fn initial_values(space: Space) -> Vec<f64> {
     }
 }
 
+/// Updates `fill` from content-stream tokens (`g`/`rg`/`k`/`cs`/`sc`/`scn`/`gs`).
+pub fn track_tok(
+    fill: &mut Fill,
+    op: &[u8],
+    operands: &[super::content::Tok],
+    space_of: &dyn Fn(&[u8]) -> Space,
+    overprint_of: &dyn Fn(&[u8]) -> Option<bool>,
+) {
+    let overprint = fill.overprint;
+    match op {
+        b"g" | b"rg" | b"k" => {
+            let (need, space) = match op {
+                b"g" => (1, Space::DeviceGray),
+                b"rg" => (3, Space::DeviceRGB),
+                _ => (4, Space::DeviceCMYK),
+            };
+            let v: Vec<f64> = operands.iter().filter_map(super::content::Tok::as_num).collect();
+            if v.len() == need {
+                *fill = Fill { space, op: Some(String::from_utf8_lossy(op).into_owned()), values: v, overprint };
+            }
+        }
+        b"cs" => {
+            if let Some(name) = operands.last().and_then(super::content::Tok::as_name) {
+                let space = space_of(name);
+                *fill = Fill { space, op: Some("cs".into()), values: initial_values(space), overprint };
+            }
+        }
+        b"sc" | b"scn" => {
+            let v: Vec<f64> = if operands.last().is_some_and(|t| t.as_name().is_some()) {
+                vec![]
+            } else {
+                operands.iter().filter_map(super::content::Tok::as_num).collect()
+            };
+            fill.op = Some(String::from_utf8_lossy(op).into_owned());
+            fill.values = v;
+        }
+        b"gs" => {
+            if let Some(name) = operands.last().and_then(super::content::Tok::as_name) {
+                if let Some(flag) = overprint_of(name) {
+                    fill.overprint = flag;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Updates `fill` for a fill operator (g / rg / k / cs / sc / scn); other operators are
 /// ignored. `space_of` resolves the colour space named by `cs`.
 pub fn track(fill: &mut Fill, op: &str, operands: &[Object], space_of: &dyn Fn(&[u8]) -> Space) {
+    let overprint = fill.overprint;
     match op {
         "g" | "rg" | "k" => {
             let (need, space) = match op {
@@ -218,13 +290,13 @@ pub fn track(fill: &mut Fill, op: &str, operands: &[Object], space_of: &dyn Fn(&
             };
             let v: Vec<f64> = operands.iter().filter_map(num).collect();
             if v.len() == need {
-                *fill = Fill { space, op: Some(op.to_string()), values: v };
+                *fill = Fill { space, op: Some(op.to_string()), values: v, overprint };
             }
         }
         "cs" => {
             if let Some(name) = operands.last().and_then(|o| o.as_name().ok()) {
                 let space = space_of(name);
-                *fill = Fill { space, op: Some("cs".into()), values: initial_values(space) };
+                *fill = Fill { space, op: Some("cs".into()), values: initial_values(space), overprint };
             }
         }
         "sc" | "scn" => {

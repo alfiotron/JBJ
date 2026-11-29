@@ -11,9 +11,10 @@
 //! - inherited or shared /Resources are copied into the owner before changing them.
 
 use super::color::{self, Fill, FillChange};
+use super::content::{self, Op, Tok};
 use super::geom::Affine;
+use super::scan::inherit_subdict;
 use crate::imaging::tiff::Bitmap;
-use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -117,8 +118,8 @@ pub enum EditKind {
         local: Affine,
         /// Drawn first (grayscale residue), with the original CTM in force before `local`.
         under: Option<String>,
-        /// Set black fill before drawing (stencil masks made from grayscale).
-        black_fill: bool,
+        /// Set mask fill operator before drawing (e.g. `"0 g"` or `"0 0 0 0.8 k"` for grayscale split masks).
+        mask_fill: Option<String>,
         /// Black level / DeviceGray change of the fill (replaced stencil masks).
         fill: Option<FillChange>,
     },
@@ -126,6 +127,8 @@ pub enum EditKind {
     Fill(FillChange),
     /// Replace only the XObject name of this draw (e.g. a colour-adjusted clone of a shared image).
     SwapName { new_name: String },
+    /// Replace every `scn` / `SCN` use of a Pattern resource name with `new_name`.
+    SwapPattern { new_name: String },
 }
 
 #[derive(Clone, Debug)]
@@ -158,67 +161,85 @@ pub fn rewrite_content(content: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String
 }
 
 /// Like `rewrite_content`, also returning how many stencil fills were actually rewritten.
-///
-/// Only the edited `/Name Do` pairs change: every other byte of the stream is copied as it
-/// was (numbers, strings, inline images, comments). `initial_fill` is the fill in force when
-/// the stream starts: the caller's fill for a Form XObject, the PDF default for a page;
-/// `space_of` resolves the colour spaces named by `cs`.
-///
-/// The `Do` draws found here must be exactly those lopdf reads (the scan counts occurrences
-/// with lopdf): if the two readings differ the stream is not rewritten (error, fail-fast).
 pub fn rewrite_content_counted(
     content: &[u8],
     edits: &[Edit],
     initial_fill: &Fill,
     space_of: &dyn Fn(&[u8]) -> color::Space,
 ) -> Result<(Vec<u8>, RewriteStats), String> {
-    let ops = super::content::ops(content).map_err(|e| format!("content stream: {e}"))?;
-    let lopdf_ops = Content::decode(content).map_err(|e| format!("content stream: {e}"))?;
-    let do_name = |o: &super::content::Op| -> Option<Vec<u8>> {
+    rewrite_content_counted_with_doc(content, edits, initial_fill, space_of, &|_| None, None)
+}
+
+/// Like `rewrite_content_counted`, tracking ExtGState overprint and resolving inline `/CS`
+/// against `doc_res`. Only the edited `/Name Do` pairs change: every other byte is copied as-is.
+pub fn rewrite_content_counted_with_doc(
+    content: &[u8],
+    edits: &[Edit],
+    initial_fill: &Fill,
+    space_of: &dyn Fn(&[u8]) -> color::Space,
+    overprint_of: &dyn Fn(&[u8]) -> Option<bool>,
+    doc_res: Option<(&Document, Option<&Dictionary>)>,
+) -> Result<(Vec<u8>, RewriteStats), String> {
+    let ops = match doc_res {
+        Some((doc, res)) => content::ops_with_resources(content, doc, res),
+        None => content::ops(content),
+    }
+    .map_err(|e| format!("content stream: {e}"))?;
+    let do_name = |o: &Op| -> Option<Vec<u8>> {
         match o.operands.last() {
-            Some(super::content::Tok::Name(n)) => Some(n.clone()),
+            Some(Tok::Name(n)) => Some(n.clone()),
             _ => None,
         }
     };
-    let ours: Vec<Vec<u8>> = ops.iter().filter(|o| o.operator == b"Do").filter_map(do_name).collect();
-    let theirs: Vec<Vec<u8>> = lopdf_ops
-        .operations
-        .iter()
-        .filter(|o| o.operator == "Do")
-        .filter_map(|o| o.operands.first().and_then(|x| x.as_name().ok()).map(<[u8]>::to_vec))
-        .collect();
-    if ours != theirs {
-        return Err(format!("content stream read in two different ways ({} / {} image draws): not rewritten", ours.len(), theirs.len()));
-    }
 
     let mut by_key: HashMap<(String, u32), &Edit> = HashMap::new();
+    let mut pat_edits: HashMap<&str, &str> = HashMap::new();
     for e in edits {
-        by_key.insert((e.name.clone(), e.occurrence), e);
+        match &e.kind {
+            EditKind::SwapPattern { new_name } => {
+                pat_edits.insert(&e.name, new_name);
+            }
+            _ => {
+                by_key.insert((e.name.clone(), e.occurrence), e);
+            }
+        }
     }
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut applied = 0usize;
+    let mut applied_pats: HashSet<String> = HashSet::new();
     let mut stats = RewriteStats::default();
     let mut out: Vec<u8> = Vec::with_capacity(content.len() + edits.len() * 64);
     let mut cursor = 0usize;
-    // non-stroking fill in force, with the q/Q stack (Java findEffectiveFillAtDo)
+    // non-stroking fill + overprint state in force, with the q/Q stack
     let mut fill = initial_fill.clone();
     let mut fill_stack: Vec<Fill> = Vec::new();
     for op in &ops {
-        let operator = String::from_utf8_lossy(&op.operator);
-        match operator.as_ref() {
-            "q" => fill_stack.push(fill.clone()),
-            "Q" => fill = fill_stack.pop().unwrap_or_else(|| fill.clone()),
-            "g" | "rg" | "k" | "cs" | "sc" | "scn" => {
-                let operands: Vec<Object> = op
-                    .operands
-                    .iter()
-                    .map(|t| match t {
-                        super::content::Tok::Num(n) => Object::Real(*n as f32),
-                        super::content::Tok::Name(n) => Object::Name(n.clone()),
-                        _ => Object::Null,
-                    })
-                    .collect();
-                color::track(&mut fill, &operator, &operands, space_of);
+        match op.operator.as_slice() {
+            b"q" => fill_stack.push(fill.clone()),
+            b"Q" => fill = fill_stack.pop().unwrap_or_else(|| fill.clone()),
+            b"g" | b"rg" | b"k" | b"cs" | b"sc" | b"gs" => {
+                color::track_tok(&mut fill, &op.operator, &op.operands, space_of, overprint_of);
+            }
+            b"scn" | b"SCN" => {
+                if op.operator == b"scn" {
+                    color::track_tok(&mut fill, &op.operator, &op.operands, space_of, overprint_of);
+                }
+                if !pat_edits.is_empty() {
+                    if let (Some(Tok::Name(raw_name)), Some(&name_start)) = (op.operands.last(), op.operand_starts.last()) {
+                        let name = String::from_utf8_lossy(raw_name);
+                        if let Some(&new_name) = pat_edits.get(name.as_ref()) {
+                            applied_pats.insert(name.into_owned());
+                            let op_txt = if op.operator == b"scn" { "scn" } else { "SCN" };
+                            let text = format!("{} {op_txt}", content::encode_name(new_name.as_bytes()));
+                            out.extend_from_slice(&content[cursor..name_start]);
+                            out.push(b' ');
+                            out.extend_from_slice(text.as_bytes());
+                            out.push(b' ');
+                            cursor = op.end;
+                        }
+                    }
+                }
+                continue;
             }
             _ => {}
         }
@@ -237,27 +258,28 @@ pub fn rewrite_content_counted(
             EditKind::Remove => Some(String::new()),
             EditKind::Fill(change) => color::fill_ops(&fill, *change).map(|fill_ops| {
                 stats.count_fill(*change);
-                let set: Vec<String> = fill_ops.iter().map(super::content::op_text).collect();
+                let set: Vec<String> = fill_ops.iter().map(content::op_text).collect();
                 format!("q {} {} Q", set.join(" "), String::from_utf8_lossy(original))
             }),
-            EditKind::SwapName { new_name } => Some(format!("/{new_name} Do")),
-            EditKind::Replace { new_name, local, under, black_fill, fill: fill_change } => {
+            EditKind::SwapName { new_name } => Some(format!("{} Do", content::encode_name(new_name.as_bytes()))),
+            EditKind::SwapPattern { .. } => unreachable!(),
+            EditKind::Replace { new_name, local, under, mask_fill, fill: fill_change } => {
                 let mut parts: Vec<String> = vec!["q".into()];
                 if let Some(u) = under {
-                    parts.push(format!("/{u} Do"));
+                    parts.push(format!("{} Do", content::encode_name(u.as_bytes())));
                 }
-                let m: Vec<String> = local.to_array().iter().map(|&v| super::content::fmt_num(v)).collect();
+                let m: Vec<String> = local.to_array().iter().map(|&v| content::fmt_num(v)).collect();
                 parts.push(format!("{} cm", m.join(" ")));
-                if *black_fill {
-                    parts.push("0 g".into());
+                if let Some(mf) = mask_fill {
+                    parts.push(mf.clone());
                 }
                 if let Some(ch) = fill_change {
                     if let Some(fill_ops) = color::fill_ops(&fill, *ch) {
                         stats.count_fill(*ch);
-                        parts.extend(fill_ops.iter().map(super::content::op_text));
+                        parts.extend(fill_ops.iter().map(content::op_text));
                     }
                 }
-                parts.push(format!("/{new_name} Do"));
+                parts.push(format!("{} Do", content::encode_name(new_name.as_bytes())));
                 parts.push("Q".into());
                 Some(parts.join(" "))
             }
@@ -271,8 +293,10 @@ pub fn rewrite_content_counted(
             cursor = op.end;
         }
     }
-    if applied != edits.len() {
-        return Err(format!("{} of {} image draws not found in the content stream", edits.len() - applied, edits.len()));
+    if applied != by_key.len() || applied_pats.len() != pat_edits.len() {
+        let missing = by_key.len() - applied + (pat_edits.len() - applied_pats.len());
+        let expected = by_key.len() + pat_edits.len();
+        return Err(format!("{missing} of {expected} image draws not found in the content stream"));
     }
     out.extend_from_slice(&content[cursor..]);
     Ok((out, stats))
@@ -280,15 +304,27 @@ pub fn rewrite_content_counted(
 
 /// Names still drawn by a content stream.
 pub fn drawn_names(content: &[u8]) -> HashSet<String> {
-    Content::decode(content).map(|c| do_names(&c)).unwrap_or_default()
+    content::ops(content).map(|ops| do_names_ops(&ops)).unwrap_or_default()
 }
 
-/// Names drawn by the `Do` operators of already decoded content.
-fn do_names(c: &Content) -> HashSet<String> {
-    c.operations
-        .iter()
-        .filter(|o| o.operator == "Do")
-        .filter_map(|o| o.operands.first().and_then(|x| x.as_name().ok()))
+/// Pattern names picked by `scn` / `SCN` operators in a content stream.
+pub fn pattern_names(content: &[u8]) -> HashSet<String> {
+    content::ops(content)
+        .map(|ops| {
+            uses_ops(&ops)
+                .into_iter()
+                .filter(|(u, _)| *u == Use::Pattern)
+                .map(|(_, n)| String::from_utf8_lossy(&n).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Names drawn by the `Do` operators of parsed operations.
+fn do_names_ops(ops: &[Op]) -> HashSet<String> {
+    ops.iter()
+        .filter(|o| o.operator == b"Do")
+        .filter_map(|o| o.operands.last().and_then(|x| x.as_name()))
         .map(|n| String::from_utf8_lossy(n).into_owned())
         .collect()
 }
@@ -301,20 +337,63 @@ pub enum OwnerRef {
 }
 
 /// The owner's resources as an owned dictionary (inherited / referenced / missing ones are
-/// resolved and copied; `fallback` is used for forms that have none).
+/// resolved and copied; `fallback` is used for forms that have none or inherit entries).
 fn resolved_resources(doc: &Document, owner: OwnerRef, fallback: Option<&Dictionary>) -> Dictionary {
     let mut res = match owner {
-        OwnerRef::Page(id) => doc.get_page_resources(id).ok().and_then(|(d, ids)| {
-            d.cloned().or_else(|| ids.first().and_then(|i| doc.get_dictionary(*i).ok()).cloned())
-        }),
-        OwnerRef::Form(id) => doc
-            .get_object(id)
-            .ok()
-            .and_then(|o| o.as_stream().ok())
-            .and_then(|s| s.dict.get(b"Resources").ok())
-            .map(|r| deref(doc, r))
-            .and_then(|r| r.as_dict().ok())
-            .cloned(),
+        OwnerRef::Page(id) => {
+            let mut base = doc
+                .get_page_resources(id)
+                .ok()
+                .and_then(|(d, ids)| {
+                    let skip = usize::from(d.is_none());
+                    let mut out = d.cloned().or_else(|| ids.first().and_then(|i| doc.get_dictionary(*i).ok()).cloned())?;
+                    for anc_id in ids.iter().skip(skip) {
+                        if let Ok(anc) = doc.get_dictionary(*anc_id) {
+                            inherit_subdict(doc, anc, &mut out, b"ColorSpace");
+                            inherit_subdict(doc, anc, &mut out, b"ExtGState");
+                            inherit_subdict(doc, anc, &mut out, b"Pattern");
+                            inherit_subdict(doc, anc, &mut out, b"Font");
+                        }
+                    }
+                    Some(out)
+                });
+            if let Some(ref mut r) = base {
+                let mut cur = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Parent").ok()).and_then(|o| o.as_reference().ok());
+                let mut guard = HashSet::new();
+                for _ in 0..64 {
+                    let Some(pid) = cur else { break };
+                    if !guard.insert(pid) {
+                        break;
+                    }
+                    let Ok(node) = doc.get_dictionary(pid) else { break };
+                    if let Some(anc_res) = node.get(b"Resources").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) {
+                        inherit_subdict(doc, anc_res, r, b"ColorSpace");
+                        inherit_subdict(doc, anc_res, r, b"ExtGState");
+                        inherit_subdict(doc, anc_res, r, b"Pattern");
+                        inherit_subdict(doc, anc_res, r, b"Font");
+                    }
+                    cur = node.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+                }
+            }
+            base
+        }
+        OwnerRef::Form(id) => {
+            let mut own = doc
+                .get_object(id)
+                .ok()
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|s| s.dict.get(b"Resources").ok())
+                .map(|r| deref(doc, r))
+                .and_then(|r| r.as_dict().ok())
+                .cloned();
+            if let (Some(ref mut r), Some(fb)) = (&mut own, fallback) {
+                inherit_subdict(doc, fb, r, b"ColorSpace");
+                inherit_subdict(doc, fb, r, b"ExtGState");
+                inherit_subdict(doc, fb, r, b"Pattern");
+                inherit_subdict(doc, fb, r, b"Font");
+            }
+            own
+        }
     }
     .or_else(|| fallback.cloned())
     .unwrap_or_default();
@@ -323,13 +402,13 @@ fn resolved_resources(doc: &Document, owner: OwnerRef, fallback: Option<&Diction
     res
 }
 
-/// Current content of an owner (decoded).
+/// Current content of an owner (strictly decoded).
 pub fn owner_content(doc: &Document, owner: OwnerRef) -> Result<Vec<u8>, String> {
     match owner {
-        OwnerRef::Page(id) => Ok(doc.get_page_content(id)),
+        OwnerRef::Page(id) => content::page_bytes(doc, id),
         OwnerRef::Form(id) => {
             let s = doc.get_object(id).and_then(|o| o.as_stream()).map_err(|e| e.to_string())?;
-            Ok(s.decompressed_content().unwrap_or_else(|_| s.content.clone()))
+            content::stream_bytes(doc, s)
         }
     }
 }
@@ -347,12 +426,13 @@ pub fn free_name(xobjects: &Dictionary, base: &str, taken: &mut HashSet<String>)
     }
 }
 
-/// New streams / pre-added XObject refs to attach to an owner, keyed by the name they will
-/// have in its resources.
+/// New streams / pre-added XObject & Pattern refs to attach to an owner, keyed by the name
+/// they will have in its resources.
 pub struct OwnerChanges {
     pub owner: OwnerRef,
     pub new_xobjects: Vec<(String, Stream)>,
     pub new_xobject_refs: Vec<(String, ObjectId)>,
+    pub new_pattern_refs: Vec<(String, ObjectId)>,
     pub edits: Vec<Edit>,
     /// Resources to use if the owner (a form) has none of its own.
     pub fallback_resources: Option<Dictionary>,
@@ -373,8 +453,12 @@ pub fn content_stream(content: Vec<u8>) -> Stream {
     }
 }
 
-/// True when any page has annotations or the document defines a Type 3 font, tiling pattern,
-/// or ExtGState soft mask that might paint an Image XObject outside the main page/form walk.
+fn is_pattern_stream(doc: &Document, s: &Stream) -> bool {
+    s.dict.get(b"PatternType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()) == Some(1)
+}
+
+/// True when any page has annotations or the document defines a Type 3 font or ExtGState soft
+/// mask that might paint an Image XObject outside the main page/form/pattern walk.
 pub fn has_implicit_drawers(doc: &Document) -> bool {
     for page in doc.get_pages().into_values() {
         if let Ok(annots) = doc.get_dictionary(page).and_then(|d| d.get(b"Annots")) {
@@ -393,15 +477,12 @@ pub fn has_implicit_drawers(doc: &Document) -> bool {
                     .and_then(|m| m.as_dict().ok())
                     .is_some_and(|m| m.has(b"G"))
         }
-        Object::Stream(s) => {
-            s.dict.get(b"PatternType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()) == Some(1)
-        }
         _ => false,
     })
 }
 
-/// True when any implicit drawer (annotation `/AP`, `ExtGState` `/SMask /G`, `Type3` font, or
-/// tiling `Pattern`) references `form_id`.
+/// True when any implicit drawer (annotation `/AP`, `ExtGState` `/SMask /G`, or `Type3` font)
+/// references `form_id` (directly or through nested Forms / Patterns).
 pub fn form_has_implicit_referrers(doc: &Document, form_id: ObjectId) -> bool {
     if !has_implicit_drawers(doc) {
         return false;
@@ -415,7 +496,7 @@ pub fn form_has_implicit_referrers(doc: &Document, form_id: ObjectId) -> bool {
             Object::Reference(r) if seen.insert(*r) => match doc.get_object(*r) {
                 Ok(Object::Dictionary(d)) => d.iter().any(|(_, v)| dict_refs_id(doc, v, target, depth + 1, seen)),
                 Ok(Object::Array(a)) => a.iter().any(|v| dict_refs_id(doc, v, target, depth + 1, seen)),
-                Ok(Object::Stream(s)) if name_entry(doc, &s.dict, b"Subtype") == Some(b"Form") => s
+                Ok(Object::Stream(s)) if name_entry(doc, &s.dict, b"Subtype") == Some(b"Form") || is_pattern_stream(doc, s) => s
                     .dict
                     .get(b"Resources")
                     .ok()
@@ -457,29 +538,18 @@ pub fn form_has_implicit_referrers(doc: &Document, form_id: ObjectId) -> bool {
     }
 
     for obj in doc.objects.values() {
-        match obj {
-            Object::Dictionary(d) => {
-                if d.get(b"SMask")
-                    .ok()
-                    .map(|m| deref(doc, m))
-                    .and_then(|m| m.as_dict().ok())
-                    .and_then(|m| m.get(b"G").ok())
-                    .is_some_and(refs_form)
-                {
-                    return true;
-                }
-                if name_entry(doc, d, b"Subtype") == Some(b"Type3") {
-                    if let Ok(r) = d.get(b"Resources") {
-                        if refs_form(r) {
-                            return true;
-                        }
-                    } else if any_page_res_refs() {
-                        return true;
-                    }
-                }
+        if let Object::Dictionary(d) = obj {
+            if d.get(b"SMask")
+                .ok()
+                .map(|m| deref(doc, m))
+                .and_then(|m| m.as_dict().ok())
+                .and_then(|m| m.get(b"G").ok())
+                .is_some_and(refs_form)
+            {
+                return true;
             }
-            Object::Stream(s) if s.dict.get(b"PatternType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()) == Some(1) => {
-                if let Ok(r) = s.dict.get(b"Resources") {
+            if name_entry(doc, d, b"Subtype") == Some(b"Type3") {
+                if let Ok(r) = d.get(b"Resources") {
                     if refs_form(r) {
                         return true;
                     }
@@ -487,7 +557,6 @@ pub fn form_has_implicit_referrers(doc: &Document, form_id: ObjectId) -> bool {
                     return true;
                 }
             }
-            _ => {}
         }
     }
     false
@@ -551,8 +620,13 @@ pub fn xobject_has_non_resource_referrers(doc: &Document, id: ObjectId) -> bool 
 /// or a page content is unreadable or nested too deep, or when a referrer is not one of the
 /// pages (forms, annotations…). Groups that name no touched image are not read at all.
 /// Forms whose own resources name a touched image they do not draw lose that name too.
-pub fn prune_unused(doc: &mut Document, touched: &HashSet<ObjectId>) -> usize {
-    drop_dead_shared_resources(doc, touched);
+pub fn prune_unused(
+    doc: &mut Document,
+    touched: &HashSet<ObjectId>,
+    untouched_pages: &HashSet<ObjectId>,
+    untouched_forms: &HashSet<ObjectId>,
+) -> usize {
+    drop_dead_shared_resources(doc, touched, untouched_pages, untouched_forms);
     doc.prune_objects().len()
 }
 
@@ -602,20 +676,20 @@ enum Use {
 
 type Uses = std::rc::Rc<[(Use, Vec<u8>)]>;
 
-/// The resource names a decoded content stream picks (`Do`, `Tf`, `gs`, `scn`/`SCN`), in order.
-fn uses(c: &Content) -> Vec<(Use, Vec<u8>)> {
-    c.operations
-        .iter()
+/// The resource names parsed operations pick (`Do`, `Tf`, `gs`, `scn`/`SCN`), in order.
+fn uses_ops(ops: &[Op]) -> Vec<(Use, Vec<u8>)> {
+    ops.iter()
         .filter_map(|o| {
-            let u = match o.operator.as_str() {
-                "Do" => Use::Do,
-                "Tf" => Use::Tf,
-                "gs" => Use::Gs,
-                // the pattern name is the last operand
-                "scn" | "SCN" => return o.operands.last().and_then(|x| x.as_name().ok()).map(|n| (Use::Pattern, n.to_vec())),
+            let u = match o.operator.as_slice() {
+                b"Do" => Use::Do,
+                b"Tf" => Use::Tf,
+                b"gs" => Use::Gs,
+                b"scn" | b"SCN" => {
+                    return o.operands.last().and_then(|x| x.as_name()).map(|n| (Use::Pattern, n.to_vec()));
+                }
                 _ => return None,
             };
-            o.operands.first().and_then(|x| x.as_name().ok()).map(|n| (u, n.to_vec()))
+            o.operands.first().and_then(|x| x.as_name()).map(|n| (u, n.to_vec()))
         })
         .collect()
 }
@@ -631,13 +705,16 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
-    fn get(&mut self, doc: &Document, id: ObjectId) -> Option<Uses> {
+    fn get(&mut self, doc: &Document, id: ObjectId, fallback_res: Option<&Dictionary>) -> Option<Uses> {
         self.uses
             .entry(id)
             .or_insert_with(|| {
                 let s = doc.get_object(id).ok()?.as_stream().ok()?;
-                let data = if s.dict.has(b"Filter") { s.decompressed_content().ok()? } else { s.content.clone() };
-                Content::decode(&data).ok().map(|c| uses(&c).into())
+                let data = content::stream_bytes(doc, s).ok()?;
+                let own_res = s.dict.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok());
+                content::ops_with_resources(&data, doc, own_res.or(fallback_res))
+                    .ok()
+                    .map(|ops| uses_ops(&ops).into())
             })
             .clone()
     }
@@ -698,7 +775,7 @@ fn drawn_from(doc: &Document, res: &Dictionary, top: Vec<(Use, Vec<u8>)>, extra:
     for id in extra {
         let v = stream(doc, &Object::Reference(*id))?;
         if seen.insert(key(&v)) {
-            stack.push((cache.get(doc, v.0)?, v.1, 1));
+            stack.push((cache.get(doc, v.0, Some(res))?, v.1, 1));
         }
     }
     while let Some((ops, own, depth)) = stack.pop() {
@@ -764,7 +841,7 @@ fn drawn_from(doc: &Document, res: &Dictionary, top: Vec<(Use, Vec<u8>)>, extra:
             if depth + 1 > MAX_NESTING {
                 return None;
             }
-            stack.push((cache.get(doc, v.0)?, v.1, depth + 1));
+            stack.push((cache.get(doc, v.0, Some(res))?, v.1, depth + 1));
         }
     }
     Some(out)
@@ -824,7 +901,12 @@ fn names_touched(doc: &Document, res: &Dictionary, touched: &HashSet<ObjectId>) 
         .is_some_and(|xo| xo.iter().any(|(_, v)| matches!(v, Object::Reference(r) if touched.contains(r))))
 }
 
-fn drop_dead_shared_resources(doc: &mut Document, touched: &HashSet<ObjectId>) {
+fn drop_dead_shared_resources(
+    doc: &mut Document,
+    touched: &HashSet<ObjectId>,
+    untouched_pages: &HashSet<ObjectId>,
+    untouched_forms: &HashSet<ObjectId>,
+) {
     // nothing replaced or removed (e.g. only K value changes): nothing to drop, no scan
     if touched.is_empty() {
         return;
@@ -879,6 +961,9 @@ fn drop_dead_shared_resources(doc: &mut Document, touched: &HashSet<ObjectId>) {
     // holder that starts from the same dictionary and keeps the same names
     let mut trimmed: HashMap<(ObjectId, Vec<Vec<u8>>), ObjectId> = HashMap::new();
     for (holder, pages) in users {
+        if pages.iter().any(|p| untouched_pages.contains(p)) {
+            continue;
+        }
         let Some(mut res) = holder_resources(doc, holder) else { continue };
         // resources that name no replaced / removed image: no content read at all
         if !names_touched(doc, &res, touched) {
@@ -902,8 +987,12 @@ fn drop_dead_shared_resources(doc: &mut Document, touched: &HashSet<ObjectId>) {
                 break;
             };
             extra.extend(ap);
-            match Content::decode(&doc.get_page_content(*page)) {
-                Ok(c) => top.extend(uses(&c)),
+            let Ok(bytes) = content::page_bytes(doc, *page) else {
+                readable = false;
+                break;
+            };
+            match content::ops_with_resources(&bytes, doc, Some(&res)) {
+                Ok(parsed) => top.extend(uses_ops(&parsed)),
                 // unreadable content: keep everything these resources offer
                 Err(_) => {
                     readable = false;
@@ -955,10 +1044,13 @@ fn drop_dead_shared_resources(doc: &mut Document, touched: &HashSet<ObjectId>) {
     let forms: Vec<ObjectId> = doc
         .objects
         .iter()
-        .filter(|(_, o)| o.as_stream().is_ok_and(|s| name_entry(doc, &s.dict, b"Subtype") == Some(b"Form")))
+        .filter(|(_, o)| o.as_stream().is_ok_and(|s| name_entry(doc, &s.dict, b"Subtype") == Some(b"Form") || is_pattern_stream(doc, s)))
         .map(|(id, _)| *id)
         .collect();
     for id in forms {
+        if untouched_forms.contains(&id) {
+            continue;
+        }
         let res_obj = doc.get_object(id).ok().and_then(|o| o.as_stream().ok()).and_then(|s| s.dict.get(b"Resources").ok());
         let res_ref = res_obj.and_then(|r| r.as_reference().ok());
         let Some(mut res) = res_obj.map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok()).cloned() else { continue };
@@ -966,7 +1058,7 @@ fn drop_dead_shared_resources(doc: &mut Document, touched: &HashSet<ObjectId>) {
             continue;
         }
         // unreadable form: keep everything
-        let Some(top) = cache.get(doc, id) else { continue };
+        let Some(top) = cache.get(doc, id, Some(&res)) else { continue };
         let Some(names) = drawn_from(doc, &res, top.to_vec(), &[], &mut cache) else { continue };
         let Some(keep) = trimmed_xobjects(doc, &res, touched, &names) else { continue };
         let kept: Vec<Vec<u8>> = keep.iter().map(|(k, _)| k.clone()).collect();
@@ -1019,16 +1111,23 @@ pub fn apply_owner_stats(doc: &mut Document, ch: OwnerChanges, cache: &mut DrawC
     let mut res = resolved_resources(doc, ch.owner, ch.fallback_resources.as_ref());
     let (new_content, stats) = {
         let (doc_ref, res_ref) = (&*doc, &res);
-        rewrite_content_counted(&content, &ch.edits, &ch.initial_fill, &|n| color::space_of(doc_ref, n, Some(res_ref)))?
+        rewrite_content_counted_with_doc(
+            &content,
+            &ch.edits,
+            &ch.initial_fill,
+            &|n| color::space_of(doc_ref, n, Some(res_ref)),
+            &|n| color::extgstate_overprint(doc_ref, n, Some(res_ref)),
+            Some((doc_ref, Some(res_ref))),
+        )?
     };
-    let decoded = Content::decode(&new_content).map_err(|e| format!("content stream: {e}"))?;
-    let still_drawn = do_names(&decoded);
+    let parsed_new = content::ops_with_resources(&new_content, doc, Some(&res)).map_err(|e| format!("content stream: {e}"))?;
+    let still_drawn = do_names_ops(&parsed_new);
 
     let mut xo = res.get(b"XObject").ok().and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
     let touched: Vec<ObjectId> = ch
         .edits
         .iter()
-        .filter(|e| !matches!(e.kind, EditKind::Fill(_)))
+        .filter(|e| !matches!(e.kind, EditKind::Fill(_) | EditKind::SwapPattern { .. }))
         .filter_map(|e| xo.get(e.name.as_bytes()).ok().and_then(|o| o.as_reference().ok()))
         .collect();
     for (name, stream) in ch.new_xobjects {
@@ -1043,22 +1142,55 @@ pub fn apply_owner_stats(doc: &mut Document, ch: OwnerChanges, cache: &mut DrawC
     // invokes: keep the names they draw (every name if one of them is unreadable). Only
     // looked at when an edited name is no longer drawn directly.
     // the page's annotation appearances may draw from the page's resources as well
-    let implicit = if ch.edits.iter().any(|e| !still_drawn.contains(&e.name)) {
+    let implicit = if ch
+        .edits
+        .iter()
+        .any(|e| !matches!(e.kind, EditKind::Fill(_) | EditKind::SwapPattern { .. }) && !still_drawn.contains(&e.name))
+    {
         let extra = match ch.owner {
             OwnerRef::Page(id) => appearance_streams(doc, id),
             OwnerRef::Form(_) => Some(Vec::new()),
         };
-        extra.and_then(|extra| drawn_from(doc, &res, uses(&decoded), &extra, cache))
+        extra.and_then(|extra| drawn_from(doc, &res, uses_ops(&parsed_new), &extra, cache))
     } else {
         None
     };
     for e in &ch.edits {
+        if matches!(e.kind, EditKind::Fill(_) | EditKind::SwapPattern { .. }) {
+            continue;
+        }
         let unused = implicit.as_ref().is_some_and(|extra| !extra.contains(&e.name)) && !still_drawn.contains(&e.name);
         if unused {
             xo.remove(e.name.as_bytes());
         }
     }
     res.set("XObject", Object::Dictionary(xo));
+
+    if !ch.new_pattern_refs.is_empty() {
+        let mut pat_dict = res
+            .get(b"Pattern")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .cloned()
+            .unwrap_or_default();
+        for (name, id) in ch.new_pattern_refs {
+            pat_dict.set(name.into_bytes(), Object::Reference(id));
+        }
+        if !has_implicit_drawers(doc) {
+            let still_pats: HashSet<String> = uses_ops(&parsed_new)
+                .into_iter()
+                .filter(|(u, _)| *u == Use::Pattern)
+                .map(|(_, n)| String::from_utf8_lossy(&n).into_owned())
+                .collect();
+            for e in &ch.edits {
+                if matches!(e.kind, EditKind::SwapPattern { .. }) && !still_pats.contains(&e.name) {
+                    pat_dict.remove(e.name.as_bytes());
+                }
+            }
+        }
+        res.set("Pattern", Object::Dictionary(pat_dict));
+    }
 
     let new_stream = content_stream(new_content);
     match ch.owner {
@@ -1072,6 +1204,7 @@ pub fn apply_owner_stats(doc: &mut Document, ch: OwnerChanges, cache: &mut DrawC
             let form = doc.get_object_mut(id).and_then(|o| o.as_stream_mut()).map_err(|e| e.to_string())?;
             form.dict.remove(b"Filter");
             form.dict.remove(b"DecodeParms");
+            form.dict.remove(b"DP");
             // lopdf compresses only when it helps: copy the filter it really used (if any)
             if let Ok(f) = new_stream.dict.get(b"Filter") {
                 form.dict.set("Filter", f.clone());
@@ -1095,7 +1228,7 @@ mod tests {
             Edit {
                 name: "Im1".into(),
                 occurrence: 1,
-                kind: EditKind::Replace { new_name: "JBJ_Im1_1".into(), local: Affine::new(2.0, 0.0, 0.0, 3.0, 4.0, 5.0), under: None, black_fill: false, fill: None },
+                kind: EditKind::Replace { new_name: "JBJ_Im1_1".into(), local: Affine::new(2.0, 0.0, 0.0, 3.0, 4.0, 5.0), under: None, mask_fill: None, fill: None },
             },
             Edit { name: "Im2".into(), occurrence: 0, kind: EditKind::Remove },
         ];
@@ -1149,7 +1282,15 @@ mod tests {
                 )
                 .with_compression(false),
             );
-            let ch = OwnerChanges { owner: OwnerRef::Form(form), new_xobjects: vec![], new_xobject_refs: vec![], edits: vec![Edit { name: "Im0".into(), occurrence: 0, kind: EditKind::Remove }], fallback_resources: None, initial_fill: Fill::default() };
+            let ch = OwnerChanges {
+                owner: OwnerRef::Form(form),
+                new_xobjects: vec![],
+                new_xobject_refs: vec![],
+                new_pattern_refs: vec![],
+                edits: vec![Edit { name: "Im0".into(), occurrence: 0, kind: EditKind::Remove }],
+                fallback_resources: None,
+                initial_fill: Fill::default(),
+            };
             apply_owner(&mut doc, ch).unwrap();
             let s = doc.get_object(form).unwrap().as_stream().unwrap();
             assert!(s.dict.get(b"DecodeParms").is_err(), "stale DecodeParms");
@@ -1216,9 +1357,13 @@ mod tests {
         ));
         assert!(xobject_has_non_resource_referrers(&doc, im));
         assert!(!xobject_has_non_resource_referrers(&doc, other));
+        // Standalone PatternType = 1 streams are walked by scan; Type 3 fonts stay implicit drawers.
         let pat = doc.add_object(Stream::new(dictionary! { "Type" => "Pattern", "PatternType" => 1 }, vec![]));
+        assert!(!has_implicit_drawers(&doc));
+        let t3 = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type3" });
         assert!(has_implicit_drawers(&doc));
         doc.objects.remove(&pat);
+        doc.objects.remove(&t3);
         assert!(!has_implicit_drawers(&doc));
     }
 
@@ -1232,7 +1377,7 @@ mod tests {
                 new_name: "JBJ_Im0_1".into(),
                 local: Affine::new(0.0, -1.0, 1.0, 0.0, 0.0, 1.0),
                 under: Some("JBJ_Im0_1_gray".into()),
-                black_fill: true,
+                mask_fill: Some("0 g".into()),
                 fill: None,
             },
         }];

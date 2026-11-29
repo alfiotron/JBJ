@@ -1,6 +1,6 @@
 //! Runs the whole job from the terminal (same code as the app's Start button):
 //!
-//!   cargo run --release --manifest-path src-tauri/Cargo.toml --example process -- in.pdf out.pdf [dpi] [--debug] [--gray] [--keep-strips] [--algo=copydot|mitchell|…] [--dither=bluenoise|decorr3]
+//!   cargo run --release --manifest-path src-tauri/Cargo.toml --example process -- in.pdf out.pdf [dpi] [--debug] [--gray] [--keep-strips] [--algo=copydot|mitchell|…] [--dither=bluenoise|decorr3] [--conform] [--devicegray]
 
 use jbj_lib::job::{run, JobInput};
 use jbj_lib::log::Log;
@@ -11,7 +11,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--") && a.parse::<f64>().is_err()).collect();
     if files.len() < 2 {
-        eprintln!("usage: process <in.pdf> <out.pdf> [dpi] [--debug] [--gray] [--keep-strips] [--algo=NAME] [--dither=NAME]");
+        eprintln!("usage: process <in.pdf> <out.pdf> [dpi] [--debug] [--gray] [--keep-strips] [--algo=NAME] [--dither=NAME] [--conform] [--devicegray]");
         std::process::exit(2);
     }
     let dpi = args.iter().find_map(|a| a.parse::<f64>().ok()).unwrap_or(812.8);
@@ -21,6 +21,8 @@ fn main() {
         debug: args.iter().any(|a| a == "--debug"),
         grayscale: args.iter().any(|a| a == "--gray"),
         enable_remove_strips: !args.iter().any(|a| a == "--keep-strips"),
+        conformance_check: args.iter().any(|a| a == "--conform"),
+        device_gray: args.iter().any(|a| a == "--devicegray"),
         ..Settings::default()
     };
     let mut s = s;

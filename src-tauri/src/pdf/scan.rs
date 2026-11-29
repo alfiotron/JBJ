@@ -5,9 +5,9 @@
 
 use super::color::{self, Fill};
 use super::colorspace::{self, ColorSpaceInfo};
+use super::content::{self, Tok};
 use super::geom::{Affine, Rect};
 use crate::settings::Settings;
-use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,7 @@ pub enum OwnerType {
     Page,
     Form,
     TransparencyGroup,
+    Pattern,
 }
 
 impl OwnerType {
@@ -64,6 +65,7 @@ impl OwnerType {
             OwnerType::Page => "PAGE",
             OwnerType::Form => "FORM",
             OwnerType::TransparencyGroup => "TRANSPARENCY_GROUP",
+            OwnerType::Pattern => "PATTERN",
         }
     }
 }
@@ -143,8 +145,25 @@ pub struct PlacedImage {
     pub should_remove: bool,
     pub needs_device_gray: bool,
     pub action: Action,
+    /// Effective printer DPI on this page's X/Y axes (swapped when `/Rotate` is 90 or 270).
+    pub page_res_x: f64,
+    pub page_res_y: f64,
     /// Why this image cannot be processed yet (e.g. JBIG2), if so.
     pub unsupported: Option<String>,
+    /// True when the whole page stays untouched byte-for-byte (contains an unsupported 1-bit image).
+    pub page_untouched: bool,
+    /// True when `Converti in DeviceGray` was skipped to preserve active overprint.
+    pub overprint_skipped_dg: bool,
+    /// Non-stroking overprint active at this `Do` (used so grayscale separation keeps K in CMYK).
+    #[serde(skip)]
+    pub active_overprint: bool,
+    /// True when this draw is inside a `TilingPattern` (`PatternType = 1`) stream.
+    #[serde(skip)]
+    pub in_pattern: bool,
+    /// True when this draw is inside an uncolored `TilingPattern` (`PaintType = 2`), where
+    /// color operators inside the pattern stream are forbidden by ISO 32000-1.
+    #[serde(skip)]
+    pub uncolored_pattern: bool,
     pub matrix_chain: Vec<MatrixStep>,
     /// ColorSpace resolved against the effective `/Resources` of this draw (including inherited).
     #[serde(skip)]
@@ -163,12 +182,13 @@ pub struct Counts {
     pub device_gray_only: u32,
 }
 
-/// One walked invocation of an indirect Form XObject (including invocations whose images
-/// needed no action), used by `job` to detect shared-form conflicts and clone variants.
+/// One walked invocation of an indirect Form XObject or TilingPattern (including invocations
+/// whose images needed no action), used by `job` to detect shared conflicts and clone variants.
 #[derive(Clone, Debug)]
 pub struct FormInvocation {
     pub key: String,
     pub form_id: ObjectId,
+    pub is_pattern: bool,
     pub page_id: ObjectId,
     pub parent_key: String,
     pub name_in_parent: String,
@@ -179,6 +199,8 @@ pub struct FormInvocation {
     /// Non-stroking fill in force at the `Do` (inherited by the form's stream).
     pub entry_fill: Fill,
 }
+
+pub type VerifiedCandidate = (u32, String, ObjectId, bool, bool, Option<ColorSpaceInfo>, Option<Dictionary>);
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,15 +216,30 @@ pub struct ScanResult {
     pub images: Vec<PlacedImage>,
     pub counts: Counts,
     pub unsupported: u32,
-    /// Pages whose content could not be read (damaged streams); the scan goes on.
-    pub unreadable_pages: Vec<u32>,
+    /// Pages left byte-for-byte untouched because they contain an unsupported 1-bit format.
+    pub untouched_pages: Vec<u32>,
+    /// Unsupported 1-bit format names found on `untouched_pages`.
+    pub untouched_formats: Vec<String>,
+    /// Draws where `Converti in DeviceGray` was skipped because overprint (`/op` / `/OP`) is active.
+    pub overprint_skipped_dg: u32,
+    /// 1-bit (or, with `grayscale`, 8-bit gray) inline images (`BI … EI`) left untouched.
+    pub inline_images: u32,
+    /// Bitmaps inside special contexts (Type 3 glyphs, `/SMask` soft-mask groups, `/AP` annotations) left untouched.
+    pub special_bitmaps: u32,
+    /// True when the PDF contains at least one digital signature or timestamp dictionary / signed signature field.
+    pub has_signature: bool,
+    #[serde(skip)]
+    pub untouched_page_ids: HashSet<ObjectId>,
+    /// Candidate supported image streams on non-Remove draws (verified before processing).
+    #[serde(skip)]
+    pub verified_candidates: Vec<VerifiedCandidate>,
     /// Indirect Image XObject ids that at least one draw left untouched (must not be mutated globally).
     #[serde(skip)]
     pub untouched_xobjects: HashSet<ObjectId>,
     /// All walked Form XObject invocations across the document, in encounter order.
     #[serde(skip)]
     pub form_invocations: Vec<FormInvocation>,
-    /// Indirect Form XObject ids skipped due to recursion / max depth (must not be mutated in place).
+    /// Indirect Form XObject ids skipped due to recursion / max depth or shared with untouched pages.
     #[serde(skip)]
     pub untouched_forms: HashSet<ObjectId>,
 }
@@ -213,6 +250,7 @@ pub enum ScanError {
     Encrypted,
     NoPages,
     Cancelled,
+    UnreadablePage { page: u32, detail: String },
 }
 
 impl std::fmt::Display for ScanError {
@@ -222,6 +260,7 @@ impl std::fmt::Display for ScanError {
             ScanError::Encrypted => write!(f, "encrypted"),
             ScanError::NoPages => write!(f, "no pages"),
             ScanError::Cancelled => write!(f, "cancelled"),
+            ScanError::UnreadablePage { page, detail } => write!(f, "unreadablePage: {page}: {detail}"),
         }
     }
 }
@@ -240,7 +279,8 @@ pub fn scan(doc: &Document, opts: &ScanOptions, progress: impl FnMut(u32, u32)) 
     scan_cancellable(doc, opts, &std::sync::atomic::AtomicBool::new(false), progress)
 }
 
-/// Like [`scan`], stopping early with [`ScanError::Cancelled`] when `cancel` is set.
+/// Like [`scan`], stopping early with [`ScanError::Cancelled`] when `cancel` is set, and
+/// with [`ScanError::UnreadablePage`] if any page content stream, Form, or XObject is corrupt.
 pub fn scan_cancellable(
     doc: &Document,
     opts: &ScanOptions,
@@ -259,22 +299,60 @@ pub fn scan_cancellable(
             return Err(ScanError::Cancelled);
         }
         let mut w = PageWalker::new(doc, opts, number, page_id, &mut result);
-        w.run();
+        if let Err(detail) = w.run() {
+            return Err(ScanError::UnreadablePage { page: number, detail });
+        }
         progress(number, total);
     }
 
+    result.has_signature = has_digital_signature(doc);
     for img in &result.images {
-        match img.action {
-            Action::Remove => result.counts.remove += 1,
-            Action::Resize => result.counts.resize += 1,
-            Action::LightenOnly => result.counts.lighten_only += 1,
-            Action::DeviceGrayOnly => result.counts.device_gray_only += 1,
+        if !img.page_untouched && img.unsupported.is_none() {
+            match img.action {
+                Action::Remove => result.counts.remove += 1,
+                Action::Resize => result.counts.resize += 1,
+                Action::LightenOnly => result.counts.lighten_only += 1,
+                Action::DeviceGrayOnly => result.counts.device_gray_only += 1,
+            }
         }
         if img.unsupported.is_some() {
             result.unsupported += 1;
         }
     }
     Ok(result)
+}
+
+fn dict_is_signature(doc: &Document, d: &Dictionary) -> bool {
+    let obj_type = d.get(b"Type").ok().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok());
+    if matches!(obj_type, Some(b"Sig" | b"DocTimeStamp")) && (d.has(b"ByteRange") || d.has(b"Contents")) {
+        return true;
+    }
+    if d.get(b"ByteRange")
+        .ok()
+        .map(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+        .is_some_and(|a| a.len() >= 4)
+        && d.has(b"Contents")
+        && d.has(b"Filter")
+    {
+        return true;
+    }
+    if d.get(b"FT").ok().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok()) == Some(b"Sig") {
+        if let Ok(v) = d.get(b"V") {
+            if !matches!(deref(doc, v), Object::Null) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_digital_signature(doc: &Document) -> bool {
+    doc.objects.values().any(|o| match o {
+        Object::Dictionary(d) => dict_is_signature(doc, d),
+        Object::Stream(s) => dict_is_signature(doc, &s.dict),
+        _ => false,
+    })
 }
 
 // ── Page geometry ───────────────────────────────────────────────────────
@@ -314,6 +392,32 @@ fn page_box(doc: &Document, page_id: ObjectId, key: &[u8], inherit: bool) -> Opt
         id = dict.get(b"Parent").ok()?.as_reference().ok()?;
     }
     None
+}
+
+/// Inheritable page `/Rotate` (0, 90, 180, or 270). Errors if non-integer or not a multiple of 90.
+pub fn page_rotation(doc: &Document, page_id: ObjectId) -> Result<u16, String> {
+    let mut id = page_id;
+    let mut seen = HashSet::new();
+    for _ in 0..64 {
+        if !seen.insert(id) {
+            break;
+        }
+        let dict = doc.get_dictionary(id).map_err(|e| format!("page tree: {e}"))?;
+        if let Ok(o) = dict.get(b"Rotate") {
+            let deg = deref(doc, o)
+                .as_i64()
+                .map_err(|_| "invalid /Rotate value (not an integer)".to_string())?;
+            if deg.rem_euclid(90) != 0 {
+                return Err(format!("invalid /Rotate angle {deg} (must be a multiple of 90)"));
+            }
+            return Ok(deg.rem_euclid(360) as u16);
+        }
+        let Ok(parent) = dict.get(b"Parent").and_then(|o| o.as_reference()) else {
+            break;
+        };
+        id = parent;
+    }
+    Ok(0)
 }
 
 /// PDFBox `getTrimBox`: TrimBox, else CropBox, else MediaBox — clipped to the MediaBox.
@@ -427,37 +531,60 @@ struct PageWalker<'a> {
     opts: &'a ScanOptions,
     page: u32,
     page_id: ObjectId,
+    page_res_x: f64,
+    page_res_y: f64,
     trim: Option<Rect>,
     names: HashSet<String>,
     occurrences: HashMap<String, u32>,
     owner_seq: u32,
     owners: Vec<Owner>,
     form_ids: Vec<ObjectId>,
+    pattern_depth: usize,
+    uncolored_pattern_depth: usize,
+    recorded_pattern_uses: HashSet<(String, String, ObjectId)>,
+    visited_special_streams: HashSet<(ObjectId, usize)>,
+    visited_type3_fonts: HashSet<(usize, usize)>,
+    special_bitmap_keys: HashSet<(Option<ObjectId>, String)>,
+    page_xobjects: Vec<ObjectId>,
+    page_form_ids: Vec<ObjectId>,
+    page_already_ok: u32,
+    page_overprint_skipped_dg: u32,
+    page_inline_images: u32,
+    page_special_bitmaps: u32,
     out: &'a mut ScanResult,
 }
 
-/// Merges missing `/ColorSpace` entries from `parent` into `child` without touching `/XObject`.
-fn inherit_color_spaces(doc: &Document, parent: &Dictionary, child: &mut Dictionary) {
-    let Some(parent_cs) = parent.get(b"ColorSpace").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
+/// Merges missing sub-dictionary entries (such as `/ColorSpace`, `/ExtGState`, `/XObject`, `/Pattern`, or `/Font`)
+/// from `parent` into `child` without overwriting entries defined on `child`.
+pub(crate) fn inherit_subdict(doc: &Document, parent: &Dictionary, child: &mut Dictionary, key: &[u8]) {
+    let Some(parent_sub) = parent.get(key).ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
         return;
     };
     let mut merged = child
-        .get(b"ColorSpace")
+        .get(key)
         .ok()
         .map(|o| deref(doc, o))
         .and_then(|o| o.as_dict().ok())
         .cloned()
         .unwrap_or_default();
     let mut changed = false;
-    for (k, v) in parent_cs.iter() {
+    for (k, v) in parent_sub.iter() {
         if !merged.has(k) {
             merged.set(k.clone(), v.clone());
             changed = true;
         }
     }
     if changed {
-        child.set("ColorSpace", Object::Dictionary(merged));
+        child.set(key.to_vec(), Object::Dictionary(merged));
     }
+}
+
+fn inherit_parent_resources(doc: &Document, parent: &Dictionary, child: &mut Dictionary) {
+    inherit_subdict(doc, parent, child, b"ColorSpace");
+    inherit_subdict(doc, parent, child, b"ExtGState");
+    inherit_subdict(doc, parent, child, b"XObject");
+    inherit_subdict(doc, parent, child, b"Pattern");
+    inherit_subdict(doc, parent, child, b"Font");
 }
 
 impl<'a> PageWalker<'a> {
@@ -467,18 +594,39 @@ impl<'a> PageWalker<'a> {
             opts,
             page,
             page_id,
+            page_res_x: opts.res_x,
+            page_res_y: opts.res_y,
             trim: trim_box(doc, page_id),
             names: HashSet::new(),
             occurrences: HashMap::new(),
             owner_seq: 0,
             owners: Vec::new(),
             form_ids: Vec::new(),
+            pattern_depth: 0,
+            uncolored_pattern_depth: 0,
+            recorded_pattern_uses: HashSet::new(),
+            visited_special_streams: HashSet::new(),
+            visited_type3_fonts: HashSet::new(),
+            special_bitmap_keys: HashSet::new(),
+            page_xobjects: Vec::new(),
+            page_form_ids: Vec::new(),
+            page_already_ok: 0,
+            page_overprint_skipped_dg: 0,
+            page_inline_images: 0,
+            page_special_bitmaps: 0,
             out,
         }
     }
 
-    fn run(&mut self) {
+    fn run(&mut self) -> Result<(), String> {
         let doc = self.doc;
+        let rot = page_rotation(doc, self.page_id)?;
+        if matches!(rot, 90 | 270) {
+            self.page_res_x = self.opts.res_y;
+            self.page_res_y = self.opts.res_x;
+        }
+        let img_start = self.out.images.len();
+
         self.owners.push(Owner {
             id: None,
             kind: OwnerType::Page,
@@ -492,7 +640,7 @@ impl<'a> PageWalker<'a> {
             let mut base = d.cloned().or_else(|| ids.first().and_then(|id| doc.get_dictionary(*id).ok()).cloned())?;
             for id in ids.iter().skip(skip) {
                 if let Ok(anc) = doc.get_dictionary(*id) {
-                    inherit_color_spaces(doc, anc, &mut base);
+                    inherit_parent_resources(doc, anc, &mut base);
                 }
             }
             Some(base)
@@ -507,76 +655,176 @@ impl<'a> PageWalker<'a> {
                 }
                 let Ok(node) = doc.get_dictionary(id) else { break };
                 if let Some(anc_res) = node.get(b"Resources").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) {
-                    inherit_color_spaces(doc, anc_res, res);
+                    inherit_parent_resources(doc, anc_res, res);
                 }
                 cur = node.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
             }
         }
-        let content = doc.get_page_content(self.page_id);
-        if !self.walk(&content, resources.as_ref(), Affine::IDENTITY, Fill::default()) {
-            self.out.unreadable_pages.push(self.page);
-        }
+        let content = content::page_bytes(doc, self.page_id)?;
+        self.walk(&content, resources.as_ref(), 0, Affine::IDENTITY, Fill::default())?;
+        self.inspect_annotations(resources.as_ref(), 0);
         self.owners.clear();
+
+        let page_imgs = &mut self.out.images[img_start..];
+        let mut bad_formats: Vec<String> = Vec::new();
+        for img in page_imgs.iter() {
+            if img.bitmap {
+                if let Some(f) = &img.unsupported {
+                    if !bad_formats.contains(f) {
+                        bad_formats.push(f.clone());
+                    }
+                }
+            }
+        }
+        if !bad_formats.is_empty() {
+            for img in page_imgs.iter_mut() {
+                img.page_untouched = true;
+            }
+            self.out.untouched_pages.push(self.page);
+            self.out.untouched_page_ids.insert(self.page_id);
+            for f in bad_formats {
+                if !self.out.untouched_formats.contains(&f) {
+                    self.out.untouched_formats.push(f);
+                }
+            }
+            for &id in &self.page_xobjects {
+                self.out.untouched_xobjects.insert(id);
+            }
+            for &fid in &self.page_form_ids {
+                self.out.untouched_forms.insert(fid);
+            }
+        } else {
+            self.out.already_ok += self.page_already_ok;
+            self.out.overprint_skipped_dg += self.page_overprint_skipped_dg;
+            self.out.inline_images += self.page_inline_images;
+            self.out.special_bitmaps += self.page_special_bitmaps;
+        }
+        Ok(())
     }
 
-    /// Interprets q / Q / cm / Do and the fill colour; returns false if the stream could not
-    /// be decoded.
-    fn walk(&mut self, content: &[u8], resources: Option<&Dictionary>, start: Affine, start_fill: Fill) -> bool {
-        let Ok(ops) = Content::decode(content) else { return false };
+    /// Interprets q / Q / cm / Do / scn / SCN / Tf / gs and fill + overprint state using JBJ's single strict parser.
+    fn walk(&mut self, content: &[u8], resources: Option<&Dictionary>, scope_tag: usize, start: Affine, start_fill: Fill) -> Result<(), String> {
+        let ops = content::ops_with_resources(content, self.doc, resources)?;
         let mut ctm = start;
         let mut fill = start_fill;
         let mut saved: Vec<(Affine, Fill)> = Vec::new();
-        for op in &ops.operations {
-            match op.operator.as_str() {
-                "q" => saved.push((ctm, fill.clone())),
-                "Q" => {
-                    if let Some((c, f)) = saved.pop() {
-                        ctm = c;
-                        fill = f;
-                    }
+        for op in &ops {
+            match op.operator.as_slice() {
+                b"q" => saved.push((ctm, fill.clone())),
+                b"Q" => {
+                    let (c, f) = saved.pop().ok_or_else(|| "Q without matching q".to_string())?;
+                    ctm = c;
+                    fill = f;
                 }
-                "cm" => {
-                    let v: Vec<f64> = op.operands.iter().filter_map(num).collect();
-                    if v.len() == 6 {
+                b"cm" => {
+                    let v: Vec<f64> = op.operands.iter().filter_map(Tok::as_num).collect();
+                    if v.len() == 6 && v.iter().all(|x| x.is_finite()) {
                         ctm = ctm.concat(Affine::new(v[0], v[1], v[2], v[3], v[4], v[5]));
                     }
                 }
-                "Do" => {
-                    if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
-                        self.draw(name, resources, ctm, &fill);
+                b"Do" => {
+                    let name = op
+                        .operands
+                        .first()
+                        .and_then(Tok::as_name)
+                        .ok_or_else(|| "Do without name".to_string())?;
+                    self.draw(name, resources, scope_tag, ctm, &fill)?;
+                }
+                b"scn" => {
+                    color::track_tok(
+                        &mut fill,
+                        b"scn",
+                        &op.operands,
+                        &|n| color::space_of(self.doc, n, resources),
+                        &|n| color::extgstate_overprint(self.doc, n, resources),
+                    );
+                    if let Some(pat_name) = op.operands.last().and_then(Tok::as_name) {
+                        self.draw_pattern(pat_name, resources, scope_tag, start)?;
                     }
                 }
-                o => color::track(&mut fill, o, &op.operands, &|n| color::space_of(self.doc, n, resources)),
+                b"SCN" => {
+                    if let Some(pat_name) = op.operands.last().and_then(Tok::as_name) {
+                        self.draw_pattern(pat_name, resources, scope_tag, start)?;
+                    }
+                }
+                b"Tf" => {
+                    if let Some(font_name) = op.operands.first().and_then(Tok::as_name) {
+                        self.inspect_font_by_name(font_name, resources, scope_tag, 0);
+                    }
+                }
+                b"gs" => {
+                    color::track_tok(
+                        &mut fill,
+                        b"gs",
+                        &op.operands,
+                        &|n| color::space_of(self.doc, n, resources),
+                        &|n| color::extgstate_overprint(self.doc, n, resources),
+                    );
+                    if let Some(gs_name) = op.operands.first().and_then(Tok::as_name) {
+                        self.inspect_extgstate(gs_name, resources, scope_tag, 0);
+                    }
+                }
+                b"BI" => {
+                    if let Some(entries) = op.operands.first().and_then(Tok::as_dict) {
+                        if is_reportable_inline_image(self.doc, entries, resources, self.opts.grayscale) {
+                            self.page_inline_images += 1;
+                        }
+                    }
+                }
+                other => color::track_tok(
+                    &mut fill,
+                    other,
+                    &op.operands,
+                    &|n| color::space_of(self.doc, n, resources),
+                    &|n| color::extgstate_overprint(self.doc, n, resources),
+                ),
             }
         }
-        true
+        Ok(())
     }
 
-    fn draw(&mut self, name: &[u8], resources: Option<&Dictionary>, ctm: Affine, fill: &Fill) {
+    fn draw(&mut self, name: &[u8], resources: Option<&Dictionary>, scope_tag: usize, ctm: Affine, fill: &Fill) -> Result<(), String> {
         let doc = self.doc;
-        let Some(res) = resources else { return };
-        let Some(xobjects) = res.get(b"XObject").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
-            return;
-        };
-        let Ok(entry) = xobjects.get(name) else { return };
+        let label = String::from_utf8_lossy(name);
+        let res = resources.ok_or_else(|| format!("missing /Resources for /{label} Do"))?;
+        let xobjects = res
+            .get(b"XObject")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .ok_or_else(|| format!("missing /XObject resources for /{label} Do"))?;
+        let entry = xobjects.get(name).map_err(|_| format!("unresolved /XObject /{label} Do"))?;
         let id = entry.as_reference().ok();
-        let Ok(stream) = deref(doc, entry).as_stream() else { return };
+        if let Some(rid) = id {
+            if !doc.objects.contains_key(&rid) {
+                return Err(format!("missing XObject {rid:?} for /{label} Do"));
+            }
+        }
+        let stream = deref(doc, entry)
+            .as_stream()
+            .map_err(|e| format!("XObject /{label} is not a stream: {e}"))?;
         let dict = &stream.dict;
         let subtype = dict.get(b"Subtype").ok().map(|s| deref(doc, s)).and_then(|s| s.as_name().ok()).unwrap_or(b"");
-        let local = String::from_utf8_lossy(name).into_owned();
+        let local = label.into_owned();
         let cur_owner_key = self.owners.last().map(|o| o.key.as_str()).unwrap_or("");
         let occ_key = format!("{cur_owner_key}||{local}");
         let occurrence = *self.occurrences.get(&occ_key).unwrap_or(&0);
         self.occurrences.insert(occ_key, occurrence + 1);
 
         if subtype == b"Image" {
-            self.image(&local, occurrence, id, dict, res, ctm);
+            if let Some(oid) = id {
+                self.page_xobjects.push(oid);
+            }
+            self.image((&local, occurrence), id, stream, res, ctm, fill)?;
         } else if subtype == b"Form" {
             if self.form_ids.len() >= MAX_FORM_DEPTH || id.is_some_and(|i| self.form_ids.contains(&i)) {
                 if let Some(fid) = id {
                     self.out.untouched_forms.insert(fid);
                 }
-                return;
+                return Ok(());
+            }
+            if let Some(fid) = id {
+                self.page_form_ids.push(fid);
             }
             let is_group = dict
                 .get(b"Group")
@@ -598,9 +846,11 @@ impl<'a> PageWalker<'a> {
             let key = format!("{parent_key}/{}:{local}#{}", kind.key_name(), self.owner_seq);
             let depth = self.owners.len();
             // A form without its own resources uses the ones of its parent; one with its own
-            // inherits missing `/ColorSpace` entries from its parent.
-            let own_res = dict.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok()).cloned().map(|mut own| {
-                inherit_color_spaces(doc, res, &mut own);
+            // inherits missing entries from its parent.
+            let raw_own = dict.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok());
+            let next_scope = raw_own.map_or(scope_tag, |r| r as *const Dictionary as usize);
+            let own_res = raw_own.cloned().map(|mut own| {
+                inherit_parent_resources(doc, res, &mut own);
                 own
             });
             let inherited_resources = if own_res.is_none() { Some(res.clone()) } else { None };
@@ -608,6 +858,7 @@ impl<'a> PageWalker<'a> {
                 self.out.form_invocations.push(FormInvocation {
                     key: key.clone(),
                     form_id: fid,
+                    is_pattern: false,
                     page_id: self.page_id,
                     parent_key: parent_key.clone(),
                     name_in_parent: local.clone(),
@@ -627,15 +878,332 @@ impl<'a> PageWalker<'a> {
                 .filter(|v| v.len() == 6)
                 .map(|v| Affine::new(v[0], v[1], v[2], v[3], v[4], v[5]))
                 .unwrap_or(Affine::IDENTITY);
-            let content = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+            let content = content::stream_bytes(doc, stream)?;
             if let Some(i) = id {
                 self.form_ids.push(i);
             }
-            self.walk(&content, Some(own_res.as_ref().unwrap_or(res)), ctm.concat(form_matrix), fill.clone());
+            let walk_res = self.walk(&content, Some(own_res.as_ref().unwrap_or(res)), next_scope, ctm.concat(form_matrix), fill.clone());
             if id.is_some() {
                 self.form_ids.pop();
             }
             self.owners.pop();
+            walk_res?;
+        }
+        Ok(())
+    }
+
+    /// Walks an indirect `TilingPattern` (`PatternType = 1`). Pattern space is anchored to the
+    /// enclosing context's initial user space (`owner_root`), independent of the current CTM at `scn`/`SCN`.
+    fn draw_pattern(&mut self, name: &[u8], resources: Option<&Dictionary>, scope_tag: usize, owner_root: Affine) -> Result<(), String> {
+        let doc = self.doc;
+        let label = String::from_utf8_lossy(name);
+        let res = resources.ok_or_else(|| format!("missing /Resources for /{label} scn"))?;
+        let patterns = res
+            .get(b"Pattern")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .ok_or_else(|| format!("missing /Pattern resources for /{label} scn"))?;
+        let entry = patterns.get(name).map_err(|_| format!("unresolved /Pattern /{label} scn"))?;
+        let id = entry.as_reference().ok();
+        if let Some(rid) = id {
+            if !doc.objects.contains_key(&rid) {
+                return Err(format!("missing Pattern {rid:?} for /{label} scn"));
+            }
+        }
+        let stream = match deref(doc, entry) {
+            Object::Dictionary(_) => return Ok(()), // Shading pattern (PatternType = 2): no content stream
+            Object::Stream(s) => s,
+            other => return Err(format!("Pattern /{label} is not a pattern: {}", other.enum_variant())),
+        };
+        let dict = &stream.dict;
+        let pat_type = dict.get(b"PatternType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok());
+        if pat_type != Some(1) {
+            return Ok(());
+        }
+        let Some(pid) = id else {
+            return Err(format!("tiling pattern /{label} must be an indirect stream"));
+        };
+        if self.form_ids.len() >= MAX_FORM_DEPTH || self.form_ids.contains(&pid) {
+            self.out.untouched_forms.insert(pid);
+            return Ok(());
+        }
+        self.page_form_ids.push(pid);
+
+        let local = label.into_owned();
+        let parent = self.owners.last().map(|o| (o.accumulated, o.key.clone()));
+        let (parent_acc, parent_key) = parent.unwrap_or((Affine::IDENTITY, format!("PAGE:{}", self.page)));
+        // Deduplicate repeated `/Pat1 scn` fills inside the same owner: one Pattern stream
+        // serves every fill in that owner.
+        if !self.recorded_pattern_uses.insert((parent_key.clone(), local.clone(), pid)) {
+            return Ok(());
+        }
+
+        let pat_matrix = dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|m| deref(doc, m).as_array().ok())
+            .map(|a| a.iter().filter_map(|x| num(deref(doc, x))).collect::<Vec<_>>())
+            .filter(|v| v.len() == 6)
+            .map(|v| Affine::new(v[0], v[1], v[2], v[3], v[4], v[5]))
+            .unwrap_or(Affine::IDENTITY);
+        let start_ctm = owner_root.concat(pat_matrix);
+        let incremental = owner_root.relative_to(parent_acc);
+        let accumulated = parent_acc.concat(incremental);
+        self.owner_seq += 1;
+        let key = format!("{parent_key}/{}:{local}#{}", OwnerType::Pattern.key_name(), self.owner_seq);
+        let depth = self.owners.len();
+        let raw_own = dict.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok());
+        let next_scope = raw_own.map_or(scope_tag, |r| r as *const Dictionary as usize);
+        let own_res = raw_own.cloned().map(|mut own| {
+            inherit_parent_resources(doc, res, &mut own);
+            own
+        });
+        let inherited_resources = if own_res.is_none() { Some(res.clone()) } else { None };
+        self.out.form_invocations.push(FormInvocation {
+            key: key.clone(),
+            form_id: pid,
+            is_pattern: true,
+            page_id: self.page_id,
+            parent_key,
+            name_in_parent: local.clone(),
+            occurrence_in_parent: 0,
+            depth,
+            inherited_resources,
+            entry_fill: Fill::default(),
+        });
+
+        let paint_type = dict.get(b"PaintType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()).unwrap_or(1);
+        self.owners.push(Owner { id: Some(pid), kind: OwnerType::Pattern, key, name: local, incremental, accumulated });
+        self.pattern_depth += 1;
+        if paint_type == 2 {
+            self.uncolored_pattern_depth += 1;
+        }
+        self.form_ids.push(pid);
+        let content = content::stream_bytes(doc, stream);
+        let walk_res = content.and_then(|bytes| {
+            self.walk(&bytes, Some(own_res.as_ref().unwrap_or(res)), next_scope, start_ctm, Fill::default())
+        });
+        self.form_ids.pop();
+        if paint_type == 2 {
+            self.uncolored_pattern_depth -= 1;
+        }
+        self.pattern_depth -= 1;
+        self.owners.pop();
+        walk_res
+    }
+
+    fn inspect_annotations(&mut self, page_res: Option<&Dictionary>, scope_tag: usize) {
+        let doc = self.doc;
+        let Ok(annots) = doc.get_dictionary(self.page_id).and_then(|p| p.get(b"Annots")) else { return };
+        let Ok(annots) = deref(doc, annots).as_array() else { return };
+        for a in annots {
+            let Ok(a) = deref(doc, a).as_dict() else { continue };
+            let Ok(ap) = a.get(b"AP").map(|o| deref(doc, o)) else { continue };
+            let Ok(ap) = ap.as_dict() else { continue };
+            for (_, v) in ap.iter() {
+                match v {
+                    Object::Reference(id) => match doc.get_object(*id) {
+                        Ok(Object::Stream(s)) => self.inspect_special_stream(Some(*id), s, page_res, scope_tag, 0),
+                        Ok(Object::Dictionary(states)) => {
+                            for (_, st) in states.iter() {
+                                if let Object::Reference(sid) = st {
+                                    if let Ok(s) = doc.get_object(*sid).and_then(|o| o.as_stream()) {
+                                        self.inspect_special_stream(Some(*sid), s, page_res, scope_tag, 0);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Object::Dictionary(states) => {
+                        for (_, st) in states.iter() {
+                            if let Object::Reference(sid) = st {
+                                if let Ok(s) = doc.get_object(*sid).and_then(|o| o.as_stream()) {
+                                    self.inspect_special_stream(Some(*sid), s, page_res, scope_tag, 0);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn inspect_font_by_name(&mut self, name: &[u8], resources: Option<&Dictionary>, scope_tag: usize, depth: usize) {
+        let Some(res) = resources else { return };
+        let Some(fonts) = res.get(b"Font").ok().map(|o| deref(self.doc, o)).and_then(|o| o.as_dict().ok()) else { return };
+        let Ok(font_obj) = fonts.get(name) else { return };
+        self.inspect_font_obj(font_obj, resources, scope_tag, depth);
+    }
+
+    fn inspect_font_obj(&mut self, font_obj: &Object, resources: Option<&Dictionary>, scope_tag: usize, depth: usize) {
+        if depth >= MAX_FORM_DEPTH {
+            return;
+        }
+        let doc = self.doc;
+        let Ok(font) = deref(doc, font_obj).as_dict() else { return };
+        if font.get(b"Subtype").ok().map(|s| deref(doc, s)).and_then(|s| s.as_name().ok()) != Some(b"Type3") {
+            return;
+        }
+        let font_ptr = font as *const Dictionary as usize;
+        if !self.visited_type3_fonts.insert((font_ptr, scope_tag)) {
+            return;
+        }
+        let raw_own = font.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok());
+        let next_scope = raw_own.map_or(scope_tag, |r| r as *const Dictionary as usize);
+        let own_res = raw_own.cloned().map(|mut own| {
+            if let Some(parent) = resources {
+                inherit_parent_resources(doc, parent, &mut own);
+            }
+            own
+        });
+        let eff_res = own_res.as_ref().or(resources);
+        let Ok(procs) = font.get(b"CharProcs").map(|p| deref(doc, p)).and_then(|p| p.as_dict()) else { return };
+        for (_, g) in procs.iter() {
+            let id = g.as_reference().ok();
+            if let Ok(s) = deref(doc, g).as_stream() {
+                self.inspect_special_stream(id, s, eff_res, next_scope, depth + 1);
+            }
+        }
+    }
+
+    fn inspect_extgstate(&mut self, name: &[u8], resources: Option<&Dictionary>, scope_tag: usize, depth: usize) {
+        if depth >= MAX_FORM_DEPTH {
+            return;
+        }
+        let Some(res) = resources else { return };
+        let Some(gs_dict) = res.get(b"ExtGState").ok().map(|o| deref(self.doc, o)).and_then(|o| o.as_dict().ok()) else {
+            return;
+        };
+        let Ok(entry) = gs_dict.get(name) else { return };
+        let Ok(g) = deref(self.doc, entry).as_dict() else { return };
+        if let Some(group_obj) = g.get(b"SMask").ok().map(|m| deref(self.doc, m)).and_then(|m| m.as_dict().ok()).and_then(|m| m.get(b"G").ok()) {
+            let gid = group_obj.as_reference().ok();
+            if let Ok(s) = deref(self.doc, group_obj).as_stream() {
+                if let Some(fid) = gid {
+                    self.out.untouched_forms.insert(fid);
+                }
+                self.inspect_special_stream(gid, s, resources, scope_tag, depth + 1);
+            }
+        }
+        if let Some(font_obj) = g.get(b"Font").ok().map(|f| deref(self.doc, f)).and_then(|f| f.as_array().ok()).and_then(|a| a.first()) {
+            self.inspect_font_obj(font_obj, resources, scope_tag, depth);
+        }
+    }
+
+    /// Inspects non-resampled auxiliary streams (`Type 3` CharProcs, `ExtGState /SMask /G`, `Annots /AP`)
+    /// so any 1-bit / grayscale bitmap they draw stays protected in `untouched_xobjects` and is
+    /// counted in `special_bitmaps`.
+    fn inspect_special_stream(
+        &mut self,
+        id: Option<ObjectId>,
+        stream: &lopdf::Stream,
+        inherited_res: Option<&Dictionary>,
+        scope_tag: usize,
+        depth: usize,
+    ) {
+        if depth >= MAX_FORM_DEPTH {
+            return;
+        }
+        let doc = self.doc;
+        let raw_own = stream.dict.get(b"Resources").ok().map(|r| deref(doc, r)).and_then(|r| r.as_dict().ok());
+        let next_scope = raw_own.map_or(scope_tag, |r| r as *const Dictionary as usize);
+        if let Some(sid) = id {
+            if !self.visited_special_streams.insert((sid, next_scope)) {
+                return;
+            }
+        }
+        let own_res = raw_own.cloned().map(|mut own| {
+            if let Some(parent) = inherited_res {
+                inherit_parent_resources(doc, parent, &mut own);
+            }
+            own
+        });
+        let eff_res = own_res.as_ref().or(inherited_res);
+        let Ok(bytes) = content::stream_bytes(doc, stream) else { return };
+        let Ok(ops) = content::ops_with_resources(&bytes, doc, eff_res) else { return };
+
+        for op in &ops {
+            match op.operator.as_slice() {
+                b"Do" => {
+                    let Some(name) = op.operands.last().and_then(Tok::as_name) else { continue };
+                    let Some(res) = eff_res else { continue };
+                    let Some(xobjects) = res.get(b"XObject").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
+                        continue;
+                    };
+                    let Ok(entry) = xobjects.get(name) else { continue };
+                    let xid = entry.as_reference().ok();
+                    let Ok(st) = deref(doc, entry).as_stream() else { continue };
+                    let subtype = st.dict.get(b"Subtype").ok().map(|s| deref(doc, s)).and_then(|s| s.as_name().ok());
+                    if subtype == Some(b"Image") {
+                        let is_stencil = st.dict.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()).unwrap_or(false);
+                        let bits = if is_stencil {
+                            1
+                        } else {
+                            st.dict.get(b"BitsPerComponent").ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok()).unwrap_or(8) as u8
+                        };
+                        let reportable = if bits == 1 {
+                            true
+                        } else if self.opts.grayscale {
+                            let cs = st.dict.get(b"ColorSpace").ok().and_then(|o| colorspace::read(doc, o, Some(res), 0));
+                            colorspace::safe_for_device_gray(cs.as_ref(), false)
+                        } else {
+                            false
+                        };
+                        if reportable {
+                            if let Some(oid) = xid {
+                                self.out.untouched_xobjects.insert(oid);
+                            }
+                            let label = String::from_utf8_lossy(name).into_owned();
+                            if self.special_bitmap_keys.insert((xid, label)) {
+                                self.page_special_bitmaps += 1;
+                            }
+                        }
+                    } else if subtype == Some(b"Form") {
+                        if let Some(fid) = xid {
+                            self.out.untouched_forms.insert(fid);
+                        }
+                        self.inspect_special_stream(xid, st, eff_res, next_scope, depth + 1);
+                    }
+                }
+                b"BI" => {
+                    if let Some(entries) = op.operands.first().and_then(Tok::as_dict) {
+                        if is_reportable_inline_image(doc, entries, eff_res, self.opts.grayscale) {
+                            self.page_special_bitmaps += 1;
+                        }
+                    }
+                }
+                b"Tf" => {
+                    if let Some(font_name) = op.operands.first().and_then(Tok::as_name) {
+                        self.inspect_font_by_name(font_name, eff_res, next_scope, depth + 1);
+                    }
+                }
+                b"gs" => {
+                    if let Some(gs_name) = op.operands.first().and_then(Tok::as_name) {
+                        self.inspect_extgstate(gs_name, eff_res, next_scope, depth + 1);
+                    }
+                }
+                b"scn" | b"SCN" => {
+                    let Some(pat_name) = op.operands.last().and_then(Tok::as_name) else { continue };
+                    let Some(res) = eff_res else { continue };
+                    let Some(patterns) = res.get(b"Pattern").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else {
+                        continue;
+                    };
+                    let Ok(entry) = patterns.get(pat_name) else { continue };
+                    let pid = entry.as_reference().ok();
+                    if let Ok(st) = deref(doc, entry).as_stream() {
+                        if st.dict.get(b"PatternType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()) == Some(1) {
+                            if let Some(id) = pid {
+                                self.out.untouched_forms.insert(id);
+                            }
+                            self.inspect_special_stream(pid, st, eff_res, next_scope, depth + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -650,9 +1218,10 @@ impl<'a> PageWalker<'a> {
         format!("{base}_{a}")
     }
 
-    fn image(&mut self, local: &str, occurrence: u32, id: Option<ObjectId>, dict: &Dictionary, res: &Dictionary, ctm: Affine) {
+    fn image(&mut self, (local, occurrence): (&str, u32), id: Option<ObjectId>, stream: &lopdf::Stream, res: &Dictionary, ctm: Affine, fill: &Fill) -> Result<(), String> {
         let doc = self.doc;
         let opts = self.opts;
+        let dict = &stream.dict;
         let int = |k: &[u8]| dict.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok());
         let is_stencil = dict.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()).unwrap_or(false);
         let bits = if is_stencil { 1 } else { int(b"BitsPerComponent").unwrap_or(8) as u8 };
@@ -672,7 +1241,7 @@ impl<'a> PageWalker<'a> {
                 if let Some(id) = id {
                     self.out.untouched_xobjects.insert(id);
                 }
-                return;
+                return Ok(());
             }
             self.out.grayscale_seen += 1;
             // Java rule: images with more than 1 bit are skipped unless "grayscale" is on.
@@ -680,14 +1249,27 @@ impl<'a> PageWalker<'a> {
                 if let Some(id) = id {
                     self.out.untouched_xobjects.insert(id);
                 }
-                return;
+                return Ok(());
             }
+        }
+        let in_pattern = self.pattern_depth > 0;
+        let uncolored_pattern = self.uncolored_pattern_depth > 0;
+        // ISO 32000-1 §8.7.4.2: uncolored tiling patterns (PaintType = 2) can only paint ImageMask stencils.
+        if uncolored_pattern && !is_stencil {
+            if let Some(id) = id {
+                self.out.untouched_xobjects.insert(id);
+            }
+            return Ok(());
         }
 
         let filters = super::extract::filters(doc, dict);
 
-        let pixel_width = int(b"Width").unwrap_or(0).unsigned_abs() as u32;
-        let pixel_height = int(b"Height").unwrap_or(0).unsigned_abs() as u32;
+        let pixel_width = int(b"Width")
+            .and_then(|v| (v > 0).then_some(v as u32))
+            .ok_or_else(|| format!("image /{local} has invalid Width"))?;
+        let pixel_height = int(b"Height")
+            .and_then(|v| (v > 0).then_some(v as u32))
+            .ok_or_else(|| format!("image /{local} has invalid Height"))?;
         let sx = ctm.scaling_x();
         let sy = ctm.scaling_y();
         let inch_x = sx.abs() / 72.0;
@@ -714,10 +1296,11 @@ impl<'a> PageWalker<'a> {
 
         let object_name = self.unique_name(local);
 
-        // ── decisions (Java PrintImageLocations.processImage) ──
+        // ── decisions (Java PrintImageLocations.processImage, plus page /Rotate & overprint rules) ──
         let (correct, target_res_x, target_res_y) =
-            target_image_dpi(res_x, res_y, rotation, opts.res_x, opts.res_y);
-        let should_remove = opts.remove_outside_trim && mostly_outside_trim(self.trim.as_ref(), &Rect::placed(ctm));
+            target_image_dpi(res_x, res_y, rotation, self.page_res_x, self.page_res_y);
+        // Never drop pattern images as "outside TrimBox": tiling patterns repeat across their whole painted path.
+        let should_remove = !in_pattern && opts.remove_outside_trim && mostly_outside_trim(self.trim.as_ref(), &Rect::placed(ctm));
         let needs_resize = opts.enable_resize && !should_remove && !correct;
         let has_mask = !is_stencil && dict.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null));
         let has_smask_matte = dict
@@ -734,8 +1317,61 @@ impl<'a> PageWalker<'a> {
         } else {
             cs_safe_for_dg
         };
-        let needs_black_change = !has_mask && (opts.lighten_solid_blacks || opts.rewrite_black) && !should_remove && bitmap && ink_is_black;
-        let needs_device_gray = opts.device_gray && !should_remove && cs_safe_for_dg && ink_is_black;
+        let mut unsupported = if should_remove {
+            None
+        } else if ctm.has_shear() {
+            Some("shear".into())
+        } else {
+            super::extract::unsupported_pixel_format(doc, dict, bitmap, is_stencil, bits, cs.as_ref())
+        };
+        if !bitmap && !should_remove && unsupported.is_none() {
+            match super::extract::is_grayscale_line_art(doc, stream, cs.as_ref(), Some(res)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Some(oid) = id {
+                        self.out.untouched_xobjects.insert(oid);
+                    }
+                    return Ok(());
+                }
+                Err(super::extract::ExtractError::Unsupported(u)) => {
+                    unsupported = Some(u);
+                }
+                Err(super::extract::ExtractError::Damaged(e)) => {
+                    return Err(format!("image /{local}: {e}"));
+                }
+            }
+        }
+        // Color operators (K rewrite / DeviceGray) are illegal inside uncolored tiling patterns (PaintType = 2).
+        let needs_black_change = !has_mask && (opts.lighten_solid_blacks || (!uncolored_pattern && opts.rewrite_black)) && !should_remove && (bitmap || opts.grayscale) && ink_is_black;
+        let stencil_or_image_black = if is_stencil { fill.is_black() } else { ink_is_black };
+        let would_device_gray = !uncolored_pattern && opts.device_gray && !should_remove && cs_safe_for_dg && stencil_or_image_black;
+        // Overprint safety: DeviceGray would knock out CMY underlays because /op /OPM only protect CMYK.
+        let overprint_skipped_dg = would_device_gray && fill.overprint && unsupported.is_none();
+        let needs_device_gray = would_device_gray && !fill.overprint;
+        let color_resources = res
+            .get(b"ColorSpace")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .map(|cs_dict| {
+                let mut d = Dictionary::new();
+                d.set("ColorSpace", Object::Dictionary(cs_dict.clone()));
+                d
+            });
+
+        if !should_remove && unsupported.is_none() {
+            if let Some(oid) = id {
+                self.out.verified_candidates.push((
+                    self.page,
+                    object_name.clone(),
+                    oid,
+                    bitmap,
+                    is_stencil,
+                    cs.clone(),
+                    color_resources.clone(),
+                ));
+            }
+        }
 
         let action = if should_remove {
             Some(Action::Remove)
@@ -748,33 +1384,18 @@ impl<'a> PageWalker<'a> {
         } else {
             None
         };
+        if overprint_skipped_dg {
+            self.page_overprint_skipped_dg += 1;
+        }
         let Some(action) = action else {
             if bitmap {
-                self.out.already_ok += 1;
+                self.page_already_ok += 1;
             }
             if let Some(id) = id {
                 self.out.untouched_xobjects.insert(id);
             }
-            return;
+            return Ok(());
         };
-
-        // Image data the pipeline cannot decode yet (only matters if pixels must be read).
-        let needs_pixels = matches!(action, Action::Resize | Action::LightenOnly);
-        let unsupported = if needs_pixels {
-            super::extract::unsupported_pixel_format(doc, dict, bitmap, is_stencil, bits, cs.as_ref())
-        } else {
-            None
-        };
-        let color_resources = res
-            .get(b"ColorSpace")
-            .ok()
-            .map(|o| deref(doc, o))
-            .and_then(|o| o.as_dict().ok())
-            .map(|cs_dict| {
-                let mut d = Dictionary::new();
-                d.set("ColorSpace", Object::Dictionary(cs_dict.clone()));
-                d
-            });
 
         self.out.images.push(PlacedImage {
             page: self.page,
@@ -813,12 +1434,55 @@ impl<'a> PageWalker<'a> {
             should_remove,
             needs_device_gray,
             action,
+            page_res_x: self.page_res_x,
+            page_res_y: self.page_res_y,
             unsupported,
+            page_untouched: false,
+            overprint_skipped_dg,
+            active_overprint: fill.overprint,
+            in_pattern,
+            uncolored_pattern,
             matrix_chain,
             resolved_cs: cs,
             color_resources,
         });
+        Ok(())
     }
+}
+
+fn inline_entry<'a>(entries: &'a [(Vec<u8>, Tok)], short: &[u8], long: &[u8]) -> Option<&'a Tok> {
+    entries.iter().rev().find(|(k, _)| k == short || k == long).map(|(_, v)| v)
+}
+
+fn is_reportable_inline_image(
+    doc: &Document,
+    entries: &[(Vec<u8>, Tok)],
+    resources: Option<&Dictionary>,
+    check_grayscale: bool,
+) -> bool {
+    if inline_entry(entries, b"IM", b"ImageMask") == Some(&Tok::Bool(true)) {
+        return true;
+    }
+    let bpc = inline_entry(entries, b"BPC", b"BitsPerComponent").and_then(Tok::as_num).map(|n| n.round() as i64);
+    if bpc == Some(1) {
+        return true;
+    }
+    if !check_grayscale {
+        return false;
+    }
+    let Some(cs_tok) = inline_entry(entries, b"CS", b"ColorSpace") else {
+        return false;
+    };
+    let obj = match cs_tok {
+        Tok::Name(n) => Object::Name(n.clone()),
+        Tok::Array(a) => match a.first().and_then(Tok::as_name) {
+            Some(b"G" | b"DeviceGray" | b"CalGray") => return true,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let info = colorspace::read(doc, &obj, resources, 0);
+    colorspace::safe_for_device_gray(info.as_ref(), false)
 }
 
 #[cfg(test)]
@@ -1234,5 +1898,53 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ScanError::Cancelled));
         assert_eq!(seen, vec![1]);
+    }
+
+    #[test]
+    fn flags_shear_skips_continuous_photo_and_counts_inline_images() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let im = image(&mut doc, 600, 600, 1, "DeviceGray", Dictionary::new());
+        let photo_px: Vec<u8> = (0..100 * 100).map(|i| 20 + (i % 200) as u8).collect();
+        let photo = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 100, "Height" => 100, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" },
+            photo_px,
+        ));
+        let line8_px: Vec<u8> = (0..100 * 100).map(|i| if i % 4 == 0 { 0 } else { 255 }).collect();
+        let line8 = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 100, "Height" => 100, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" },
+            line8_px,
+        ));
+
+        let c1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 72 0 40 72 50 50 cm /Im1 Do Q q 8 0 0 8 10 10 cm BI /W 2 /H 1 /BPC 1 /IM true ID \x80 EI Q".to_vec(),
+        ));
+        let c2 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 72 0 0 72 50 50 cm /Ph Do Q q 72 0 0 72 150 50 cm /Ln Do Q q 8 0 0 8 10 10 cm BI /W 2 /H 1 /BPC 1 /IM true ID \x80 EI Q q 8 0 0 8 20 10 cm BI /W 2 /H 1 /BPC 8 /CS /RGB ID 123456 EI Q".to_vec(),
+        ));
+        let mk = |doc: &mut Document, cid: ObjectId, xo: Dictionary| {
+            doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => cid,
+                "Resources" => dictionary! { "XObject" => xo },
+                "MediaBox" => vec![0.into(), 0.into(), 500.into(), 500.into()],
+            })
+        };
+        let p1 = mk(&mut doc, c1, dictionary! { "Im1" => im });
+        let p2 = mk(&mut doc, c2, dictionary! { "Ph" => photo, "Ln" => line8 });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2 }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        let mut o = opts(1200.0);
+        o.grayscale = true;
+        let r = scan(&doc, &o, |_, _| {}).unwrap();
+        assert_eq!(r.untouched_pages, vec![1]);
+        assert_eq!(r.untouched_formats, vec!["shear".to_string()]);
+        assert!(r.untouched_xobjects.contains(&photo));
+        assert_eq!(r.inline_images, 1, "only page 2's 1-bit inline image counts; RGB inline ignored and page 1 untouched");
+        assert!(r.images.iter().any(|i| i.page == 2 && i.object_name == "Ln" && i.unsupported.is_none()));
+        assert!(!r.images.iter().any(|i| i.object_name == "Ph"));
     }
 }

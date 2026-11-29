@@ -112,7 +112,14 @@ pub fn read(doc: &Document, obj: &Object, resources: Option<&Dictionary>, depth:
                 .unwrap_or(1);
             Some(ColorSpaceInfo::simple("ICCBased", n.clamp(1, 4) as u8))
         }
-        "Separation" => Some(ColorSpaceInfo::simple("Separation", 1)),
+        "Separation" => {
+            let colorant = arr.get(1).map(|o| deref(doc, o)).and_then(|o| o.as_name().ok());
+            if colorant == Some(b"Black") {
+                Some(ColorSpaceInfo::simple("Separation:Black", 1))
+            } else {
+                Some(ColorSpaceInfo::simple("Separation", 1))
+            }
+        }
         "DeviceN" => {
             let n = arr.get(1).and_then(|a| deref(doc, a).as_array().ok()).map(|a| a.len()).unwrap_or(1);
             Some(ColorSpaceInfo::simple("DeviceN", n.clamp(1, 32) as u8))
@@ -137,12 +144,15 @@ pub fn read(doc: &Document, obj: &Object, resources: Option<&Dictionary>, depth:
     }
 }
 
-/// Lookup entry perceived as black (Java `isLookupEntryBlack`).
+/// Lookup entry perceived as black (Java `isLookupEntryBlack`), including `Indexed` over `/Separation /Black`.
 fn lookup_entry_black(lookup: &[u8], off: usize, n: usize, base: &str) -> bool {
     if off + n > lookup.len() || base == "Separation" {
         return false;
     }
     let v = &lookup[off..off + n];
+    if base == "Separation:Black" {
+        return n == 1 && v[0] > 204;
+    }
     match n {
         1 => v[0] < 32,
         3 => v.iter().all(|&x| x < 32),
@@ -158,7 +168,7 @@ fn lookup_entry_black(lookup: &[u8], off: usize, n: usize, base: &str) -> bool {
 pub fn bitmap_ink_is_black(cs: Option<&ColorSpaceInfo>) -> bool {
     let Some(cs) = cs else { return false };
     match cs.name.as_str() {
-        "DeviceN" | "Separation" => false,
+        "DeviceN" | "Separation" | "Separation:Black" => false,
         "Indexed" => {
             let Some((base, n, hival, lookup)) = &cs.indexed else { return false };
             if *hival < 1 || base == "DeviceN" {
@@ -179,9 +189,61 @@ pub fn bitmap_ink_is_black(cs: Option<&ColorSpaceInfo>) -> bool {
 pub fn safe_for_device_gray(cs: Option<&ColorSpaceInfo>, bitmap: bool) -> bool {
     let Some(cs) = cs else { return false };
     if bitmap {
-        cs.name != "DeviceN" && cs.name != "Separation"
+        if cs.name == "DeviceN" || cs.name.starts_with("Separation") {
+            return false;
+        }
+        if let Some((base, _, _, _)) = &cs.indexed {
+            if matches!(base.as_str(), "Separation" | "DeviceN") {
+                return false;
+            }
+        }
+        true
     } else {
         cs.components == 1 && matches!(cs.name.as_str(), "DeviceGray" | "CalGray" | "ICCBased")
+    }
+}
+
+/// Returns the `/Gamma` exponent (ISO 32000-1 Table 64, default `1.0`) if `obj` resolves to `/CalGray`.
+pub fn calgray_gamma(doc: &Document, obj: &Object, resources: Option<&Dictionary>) -> Option<f64> {
+    let resolved = resolve_object(doc, obj, resources);
+    if resolved.as_name().ok() == Some(b"CalGray") {
+        return Some(1.0);
+    }
+    let arr = resolved.as_array().ok()?;
+    let family = arr.first().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok())?;
+    if family != b"CalGray" {
+        return None;
+    }
+    let gamma = arr
+        .get(1)
+        .map(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Gamma").ok())
+        .map(|o| deref(doc, o))
+        .and_then(|o| match o {
+            Object::Integer(i) => Some(*i as f64),
+            Object::Real(r) => Some(*r as f64),
+            _ => None,
+        })
+        .filter(|g| g.is_finite() && *g > 0.0)
+        .unwrap_or(1.0);
+    Some(gamma)
+}
+
+/// Remaps 8-bit grayscale samples encoded in `CalGray(gamma)` (`Y = A^gamma`) into sRGB `DeviceGray`.
+pub fn remap_calgray_pixels_to_srgb(pixels: &mut [u8], gamma: f64) {
+    if !gamma.is_finite() || gamma <= 0.0 {
+        return;
+    }
+    let mut lut = [0u8; 256];
+    lut[255] = 255;
+    for (i, slot) in lut.iter_mut().enumerate().take(255).skip(1) {
+        let y = (i as f64 / 255.0).powf(gamma);
+        let s = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+        *slot = (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+    }
+    for p in pixels {
+        *p = lut[*p as usize];
     }
 }
 
@@ -268,5 +330,58 @@ mod tests {
         let (_, n, hival, lookup) = info.indexed.as_ref().unwrap();
         assert_eq!((*n, *hival, lookup.as_slice()), (1, 1, &[255, 0][..]));
         assert!(bitmap_ink_is_black(Some(&info)));
+    }
+
+    #[test]
+    fn indexed_separation_black_is_recognized_unlike_spot_separation() {
+        let mut doc = Document::with_version("1.5");
+        let tint = doc.add_object(dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1 });
+        let idx = |name: &[u8]| {
+            let sep = Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(name.to_vec()),
+                Object::Name(b"DeviceCMYK".to_vec()),
+                tint.into(),
+            ]);
+            Object::Array(vec![
+                Object::Name(b"Indexed".to_vec()),
+                sep,
+                Object::Integer(1),
+                Object::String(vec![0, 255], StringFormat::Hexadecimal),
+            ])
+        };
+        let black_cs = read(&doc, &idx(b"Black"), None, 0).unwrap();
+        assert!(bitmap_ink_is_black(Some(&black_cs)));
+        assert!(safe_for_device_gray(Some(&black_cs), true));
+
+        let spot_cs = read(&doc, &idx(b"PANTONE 185 C"), None, 0).unwrap();
+        assert!(!bitmap_ink_is_black(Some(&spot_cs)));
+        assert!(!safe_for_device_gray(Some(&spot_cs), true));
+    }
+
+    #[test]
+    fn calgray_gamma_reads_and_remaps_to_srgb() {
+        let doc = Document::with_version("1.5");
+        let g_default = Object::Array(vec![
+            Object::Name(b"CalGray".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+        ]);
+        let g_22 = Object::Array(vec![
+            Object::Name(b"CalGray".to_vec()),
+            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()], "Gamma" => 2.2f32 }.into(),
+        ]);
+        assert_eq!(calgray_gamma(&doc, &g_default, None), Some(1.0));
+        assert!((calgray_gamma(&doc, &g_22, None).unwrap() - 2.2).abs() < 1e-6);
+        assert_eq!(calgray_gamma(&doc, &Object::Name(b"DeviceGray".to_vec()), None), None);
+
+        let mut linear = vec![0u8, 160, 255];
+        remap_calgray_pixels_to_srgb(&mut linear, 1.0);
+        assert_eq!((linear[0], linear[2]), (0, 255));
+        assert!((204..=212).contains(&linear[1]), "linear 160 -> sRGB ~208, got {}", linear[1]);
+
+        let mut already_22 = vec![0u8, 160, 255];
+        remap_calgray_pixels_to_srgb(&mut already_22, 2.2);
+        assert_eq!((already_22[0], already_22[2]), (0, 255));
+        assert!(already_22[1].abs_diff(160) <= 5, "gamma 2.2 stays ~160, got {}", already_22[1]);
     }
 }

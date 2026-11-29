@@ -17,6 +17,7 @@ Per ogni PDF aperto, JBJ analizza pagine, moduli XObject e trasformazioni grafic
    - [Pagina](#34-pagina)
    - [Impostazioni Generali](#35-impostazioni-generali)
    - [Impostazioni Avanzate](#36-impostazioni-avanzate)
+   - [Conformità](#37-conformità)
 4. [Barra dei menu e scorciatoie da tastiera](#4-barra-dei-menu-e-scorciatoie-da-tastiera)
 5. [Formati supportati, limiti noti e file di configurazione](#5-formati-supportati-limiti-noti-e-file-di-configurazione)
 6. [Messaggi di errore e risoluzione dei problemi](#6-messaggi-di-errore-e-risoluzione-dei-problemi)
@@ -30,7 +31,7 @@ Per ogni PDF aperto, JBJ analizza pagine, moduli XObject e trasformazioni grafic
 
 La finestra di JBJ è divisa in due aree:
 
-- **Barra laterale sinistra (impostazioni rapide)**: mantiene sempre visibili le opzioni più usate (*Stampante*, *Ricampionamento*, *Neri pieni*, *Pagina*). Tutte le modifiche nella barra laterale e nella finestra Impostazioni vengono salvate automaticamente su disco appena cambiate. In fondo si trova il collegamento **Impostazioni (`⌘,` su macOS / `Ctrl+,` su Windows e Linux)** per i parametri di dettaglio.
+- **Barra laterale sinistra (impostazioni rapide)**: mantiene sempre visibili le opzioni più usate (*Stampante*, *Ricampionamento*, *Neri pieni*, *Pagina*, *Conformità*). Tutte le modifiche nella barra laterale e nella finestra Impostazioni vengono salvate automaticamente su disco appena cambiate. In fondo si trova il collegamento **Impostazioni (`⌘,` su macOS / `Ctrl+,` su Windows e Linux)** per i parametri di dettaglio.
 - **Area di lavoro destra**:
   - **Barra degli strumenti in alto**: mostra il nome del file aperto e lo stato corrente (*Nessun PDF aperto*, *Analisi in corso*, *Pronto*, *Elaborazione in corso*, *Interruzione in corso…*, *Completato*, *Interrotto*, *Non riuscito*), insieme ai pulsanti:
     - **Apri PDF** (icona cartella): apre la finestra di selezione file.
@@ -39,34 +40,36 @@ La finestra di JBJ è divisa in due aree:
     - **Interrompi**: ferma l’elaborazione in corso.
     - **Avvia**: esegue il lavoro sul PDF analizzato.
   - **Riquadro del documento**: mostra miniatura a retino, nome del PDF, numero di pagine, dimensione su disco, conteggio delle immagini totali e delle immagini al tratto, oltre al percorso di destinazione (**Salva in …**) con il pulsante **Cambia…** per scegliere un percorso o un nome specifico per quel file.
-  - **Barra di avanzamento**: mostra la fase attiva, la percentuale complessiva, il contatore `Immagine n di N` durante il ricampionamento e la stima del tempo residuo.
-  - **Elenco delle 5 fasi**:
+  - **Barra di avanzamento**: mostra la fase attiva, la percentuale complessiva, il contatore `Immagine n di N` durante il ricampionamento (o `Pagina n di N` durante l’eventuale verifica di conformità) e la stima del tempo residuo.
+  - **Elenco delle fasi** *(5 fasi per impostazione predefinita; 6 con Verifica conformità attiva)*:
     1. **Lettura del PDF** *(0–10 %)*
     2. **Ricerca immagini** *(10–20 %)*
     3. **Ricampionamento immagini** *(20–85 %)*
     4. **Riscrittura pagine** *(85–95 %)*
-    5. **Salvataggio** *(95–100 %)*
+    5. **Verifica di conformità** *(opzionale, tra Riscrittura pagine e Salvataggio: compare ed è eseguita solo con «Verifica conformità» accesa, ridistribuendo le percentuali finali)*
+    6. **Salvataggio** *(95–100 %)*
   - **Scheda «Cosa farà JBJ»**: al termine dell’analisi mostra in anteprima il piano esatto delle operazioni senza scrivere nulla su disco:
     - *Immagini da ricampionare a … dpi*
     - *Immagini fuori dal formato di taglio da togliere*
     - *Immagini con solo la modifica del nero*
     - *Immagini con solo la conversione DeviceGray*
     - *Immagini al tratto già a posto*
-    - Eventuali avvisi su formati non supportati o pagine illeggibili, e il pannello espandibile **Dettagli immagini** (tabella con le prime 400 immagini: Pag., Immagine, Pixel, Risoluzione, Diventa, Azione).
+    - Eventuali avvisi sulle pagine lasciate intatte al byte per formati 1-bit non supportati, sui formati grigi non supportati e sulle immagini in sovrastampa escluse da *Converti in DeviceGray*, oltre al pannello espandibile **Dettagli immagini** (tabella con le prime 400 immagini: Pag., Immagine, Pixel, Risoluzione, Diventa, Azione).
 
 ### Flusso di lavoro in 5 passi
 
 1. **Apri il PDF**: clicca **Apri PDF**, usa `⌘O` / `Ctrl+O`, riapri uno degli ultimi file da **Archivio › Apri recenti**, oppure trascina (*drag & drop*) il file PDF direttamente sull’area di lavoro della finestra.
 2. **Attendi l’analisi automatica**: JBJ esamina tutte le pagine e compila la scheda *Cosa farà JBJ*. In questa fase non viene scritto o modificato alcun file. Se cambi stampante o opzioni che influenzano la scansione (es. *Togli immagini fuori taglio*, *Grigi che sono tratto*, *Retino blue noise*, *Inchiostro K*, *Converti in DeviceGray*, *Ridimensiona immagini*), JBJ riesegue automaticamente l’analisi sul documento aperto.
 3. **Verifica la destinazione**: controlla il percorso mostrato sotto *Salva in*. Premi **Cambia…** (oppure `⇧⌘S` / `Ctrl+Shift+S`) se vuoi salvare in un’altra cartella o con un altro nome.
-4. **Premi Avvia** (`⌘R` / `Ctrl+R`): JBJ elabora le immagini in parallelo, aggiorna le pagine e salva il PDF finale.
-5. **Controlla il risultato**: a lavoro completato, JBJ indica quante immagini sono state ricampionate, tolte, schiarite, ricolorate o convertite in `DeviceGray`, la dimensione del file di uscita e il tempo impiegato. Clicca l’icona lente per mostrare il PDF elaborato nel file manager.
+4. **Premi Avvia** (`⌘R` / `Ctrl+R`): JBJ elabora le immagini in parallelo, aggiorna le pagine, esegue l’eventuale *Verifica di conformità* prima del salvataggio e salva il PDF finale. Se nella cartella c’è già un file con lo stesso nome (per esempio un `Processed_…pdf` di una lavorazione precedente), JBJ mostra una finestra con tre scelte: **Sostituisci**, **Mantieni entrambi** (il nuovo file prende un numero, per esempio `Processed_libro (2).pdf`) oppure **Annulla** (anche con `Esc`, per fermarsi prima di iniziare). Se hai scelto il nome con **Cambia…**, la conferma l’hai già data nella finestra di salvataggio.
+5. **Controlla il risultato**: a lavoro completato, JBJ indica quante immagini sono state ricampionate, tolte, schiarite, ricolorate o convertite in `DeviceGray`, eventuali immagini in sovrastampa lasciate nello spazio colore originale, la dimensione del file di uscita e il tempo impiegato; con *Verifica conformità* attiva, il riepilogo riporta anche **«N pagine verificate»** *(«1 pagina verificata» per una sola pagina)*. Se una pagina contiene un’immagine a 1 bit in un formato non supportato (per esempio `JBIG2`), JBJ lascia **l’intera pagina intatta al byte** e lo segnala (*La pagina X contiene un formato 1-bit non supportato: verrà lasciata intatta al byte*) sia dopo l’analisi sia nel riepilogo finale; il resto del documento viene elaborato normalmente. Se invece una pagina o un’immagine risulta danneggiata o illeggibile, oppure se una pagina non supera la *Verifica di conformità*, JBJ blocca subito l’elaborazione prima di salvare indicando il numero della pagina (e, per la conformità, il tipo di errore) senza scrivere alcun PDF. Clicca l’icona lente per mostrare il PDF elaborato nel file manager.
 
 ### Interruzione, fail-fast e protezione dell’originale
 
 - **Interrompi (`⌘.` / `Ctrl+.`)**: arresta il lavoro prima che venga scritto il file di uscita. Quando interrompi, nessun PDF parziale viene salvato.
-- **Regola fail-fast**: se anche una sola immagine valida non può essere elaborata o una pagina non può essere riscritta, JBJ annulla l’intera operazione e non scrive il PDF di uscita, così non rischi mai di mandare in stampa un file incompleto. I dettagli tecnici vengono registrati nel diario (`jbj.log`).
-- **Scrittura atomica e protezione dell’originale**: JBJ rifiuta sempre di sovrascrivere il PDF sorgente. Durante il salvataggio scrive prima su un file temporaneo (`.pdf.jbjtmp`) e lo rinomina al nome definitivo solo a scrittura completata con successo.
+- **Regola fail-fast**: in prestampa un PDF difettoso non deve mai arrivare in macchina con pagine saltate silenziosamente. Se anche una sola pagina ha un contenuto danneggiato o illeggibile, oppure anche una sola immagine è corrotta o troncata (anche se già alla risoluzione della stampante), JBJ blocca immediatamente l’analisi o l’elaborazione indicando il numero della pagina interessata e **non scrive alcun PDF di uscita**. Allo stesso modo, con **Verifica conformità** attiva, se anche una sola pagina modificata non supera i controlli pre-salvataggio, JBJ si ferma prima di salvare indicando la pagina e il tipo di errore, senza scrivere alcun file di uscita. I dettagli tecnici vengono registrati nel diario (`jbj.log`).
+- **Scrittura atomica e protezione dell’originale**: JBJ rifiuta sempre di sovrascrivere il PDF sorgente. Durante il salvataggio scrive prima su un file temporaneo (`.pdf.jbjtmp`), si assicura che sia davvero registrato sul disco e solo allora lo rinomina al nome definitivo: anche un’interruzione di corrente non lascia un PDF vuoto o a metà.
+- **Spazio su disco**: prima di iniziare JBJ controlla che nella cartella di destinazione ci sia almeno lo spazio occupato dal PDF originale, e prima di salvare ricontrolla lo spazio esatto che servirà. Se manca, si ferma subito con un messaggio che indica quanto spazio serve e quanto è libero (in **MB** o **GB**), senza scrivere nulla.
 
 ---
 
@@ -90,6 +93,7 @@ Le opzioni di uso quotidiano, sempre visibili a sinistra nella finestra principa
 | **Converti in DeviceGray** | Barra laterale › Neri pieni | Disattivo | Attivo / Disattivo | Fa riconoscere al RIP le immagini al tratto come solo nero |
 | **Togli immagini fuori taglio** | Barra laterale › Pagina | Attivo | Attivo / Disattivo | Rimuove immagini poste fuori dal formato di taglio (*TrimBox*) |
 | **Grigi che sono tratto** | Barra laterale › Pagina | Disattivo | Attivo / Disattivo | Estrae il tratto nero (0–4) dai grigi a 8 bit e lo ricampiona a 1 bit |
+| **Verifica conformità** | Barra laterale › Conformità e Impostazioni › Avanzate | Disattivo | Attivo / Disattivo | Controlla prima del salvataggio testi/balloon e registro delle immagini |
 
 ### Opzioni avanzate (solo nella finestra Impostazioni)
 
@@ -143,7 +147,7 @@ Non compaiono nella barra laterale: si aprono con **Impostazioni** (`⌘,` / `Ct
 
 JBJ calcola la risoluzione effettiva di ogni immagine posizionata sul PDF (tenendo conto della matrice di trasformazione `cm` e di eventuali Form XObject / gruppi di trasparenza annidati). Se la risoluzione orizzontale o verticale differisce da quella della stampante scelta per più di `0,01 dpi`, l’immagine viene ricampionata alle dimensioni esatte in pixel richieste per la stampante selezionata.
 
-Per le stampanti con **DPI asimmetrici** (orizzontale ≠ verticale), JBJ ricampiona gli assi X e Y in modo indipendente e adatta la geometria della maschera blue noise dei neri pieni stirando la tile lungo l’asse a risoluzione maggiore.
+Per le stampanti con **DPI asimmetrici** (orizzontale ≠ verticale), JBJ ricampiona gli assi X e Y in modo indipendente e adatta la geometria della maschera blue noise dei neri pieni stirando la tile lungo l’asse a risoluzione maggiore. Se la pagina del PDF ha una rotazione di `90°` o `270°` (attributo `/Rotate`, anche ereditato dal nodo delle pagine), JBJ scambia automaticamente gli assi orizzontale e verticale della stampante rispetto allo spazio utente della pagina, così i DPI finali corrispondono all’orientamento reale di stampa.
 
 #### Gestire le stampanti in *Impostazioni › Stampanti*
 
@@ -182,6 +186,7 @@ JBJ usa una reimplementazione della funzione di ricampionamento per adattare le 
 - **Come funziona**: lavora direttamente da 1 bit a 1 bit, senza immagine intermedia in scala di grigi e senza dithering finale. Per ogni pixel di uscita somma la parte di nero dei pixel originali che lo coprono, calcolata sul rapporto esatto tra la risoluzione dell’immagine e quella della stampante, poi decide bianco o nero con una diffusione dell’errore a rumore fisso che sposta il residuo a sinistra, sotto o a destra. Le zone piene e quelle vuote restano pulite.
 - **Opzioni che non lo riguardano**: *Riduzione adattiva*, *Anti-aliasing minimo*, *Anti-aliasing massimo* e *Black lift* valgono solo per gli altri quattro algoritmi; con Copydot Toolkit appaiono disattivate.
 - **Immagini ruotate nella pagina**: prima vengono ruotate su pixel isotropi alla risoluzione originale e riportate a 1 bit con il **Dithering** scelto, poi ricampionate da Copydot Toolkit esattamente ai DPI orizzontali e verticali della stampante (anche con risoluzioni asimmetriche, ad esempio 1200×600 o 600×1200 dpi).
+- **Rapporti di scala estremi**: se il rapporto tra risoluzione sorgente e risoluzione della stampante esce dall’intervallo numerico del filtro Copydot, JBJ ricampiona automaticamente quell’immagine con **Mitchell** e lo segnala nel diario (`jbj.log`) e nel riepilogo finale.
 
 ##### Mitchell, Lanczos, Bicubico, B-Spline
 
@@ -301,7 +306,7 @@ Per il nero ci sono due funzioni **separate**, ognuna con il suo interruttore e 
 - **Con DeviceGray**: in `DeviceGray` la scala è invertita, il nero pieno vale `0` e il bianco `1`. Se è attivo anche *Converti in DeviceGray*, JBJ fa la conversione da solo: 100K diventa grigio `0`, 85K diventa grigio `0,15` (cioè `1 − 0,85`).
 - **Come funziona** (a livello di oggetto PDF, senza toccare i pixel):
   - **Maschere stencil (`ImageMask`)**: se il riempimento è nero, la singola maschera viene disegnata con il nero al valore scelto (`q <colore> /Maschera Do Q`), senza alterare il resto della pagina né le maschere colorate. Il colore conta anche quando la maschera sta in un oggetto riutilizzato (Form XObject) che la pagina disegna con una tinta piatta: in quel punto la maschera resta nella sua tinta, mentre gli altri disegni in nero dello stesso oggetto prendono il valore K. Per decidere se il riempimento è nero JBJ guarda lo spazio colore in uso: nero in scala di grigi, RGB o CMYK (anche con profilo ICC) e la separazione chiamata `Black` al 100 %; le tinte piatte e gli spazi multicanale non sono mai considerati nero.
-  - **Immagini indicizzate (`Indexed`)**: le sole voci della palette che sono nero puro prendono il valore scelto (purché non sia attivo *Converti in DeviceGray*). Sono riconosciuti anche gli spazi colore dichiarati tramite nome nelle risorse (`/Resources /ColorSpace`).
+  - **Immagini indicizzate (`Indexed`)**: le sole voci della palette che sono nero puro prendono il valore scelto (purché non sia attivo *Converti in DeviceGray*). Sono riconosciuti gli spazi colore dichiarati tramite nome nelle risorse (`/Resources /ColorSpace`) e anche le palette indicizzate costruite sopra la separazione `Black` (`/Separation /Black`), mentre le tinte piatte restano sempre intatte.
   - **Immagini convertite in `DeviceGray`**: il valore, già invertito, va nell’array `/Decode`, anche quando la stessa immagine è stata bucata dal retino.
 
 #### Converti in DeviceGray
@@ -309,7 +314,8 @@ Per il nero ci sono due funzioni **separate**, ognuna con il suo interruttore e 
 - **Valore predefinito**: **Disattivo**.
 - **A cosa serve**: alcuni RIP trattano le immagini in CMYK come quadricromia anche quando C, M e Y valgono 0. Un’ulteriore conversione o un nuovo ricampionamento nel RIP può generare moiré. Dichiarare l’immagine in `DeviceGray` aiuta il RIP a trattarla come solo nero. Il risultato dipende anche dalle impostazioni della macchina e dalla corrispondenza con la risoluzione di stampa.
 - **Come funziona**: imposta lo spazio colore **`DeviceGray`** sulle immagini al tratto con inchiostro nero (salvate per esempio come `DeviceRGB`, `DeviceCMYK`, `ICCBased`, `CalGray` o `Indexed`, anche quando referenziate per nome in `/Resources`), sui riempimenti neri delle maschere stencil e sui residui in scala di grigi a 1 componente.
-  - Lascia intatti i colori speciali (`Separation`), gli spazi multicanale (`DeviceN`), le immagini indicizzate senza nero e le maschere disegnate con un colore diverso dal nero (anche quando il colore arriva dalla pagina che disegna l’oggetto in cui si trovano).
+  - **Protezione sovrastampa (`/OP` / `/op`)**: se l’immagine o la maschera è disegnata con la **sovrastampa di riempimento attiva** (`/op true`, oppure `/OP true` quando `/op` è omesso nello stato grafico `ExtGState`), *Converti in DeviceGray* **non agisce anche se l’opzione è selezionata**: convertire in `DeviceGray` farebbe infatti forare le lastre C/M/Y sottostanti invece di sovrastamparle. In questi casi lo spazio colore resta intatto, mentre ricampionamento, *Retino blue noise* e *Inchiostro K* (nello spazio colore originale) continuano a essere applicati regolarmente; JBJ segnala il numero di elementi saltati sia in *Cosa farà JBJ* sia nel riepilogo finale.
+  - Lascia inoltre intatti i colori speciali (`Separation`), gli spazi multicanale (`DeviceN`), le immagini indicizzate senza nero e le maschere disegnate con un colore diverso dal nero (anche quando il colore arriva dalla pagina che disegna l’oggetto in cui si trovano).
   - Se un’immagine è già alla risoluzione della stampante, JBJ cambia solo il dizionario dell’immagine o il riempimento, senza riscrivere i pixel. Se la stessa immagine XObject è riutilizzata anche altrove senza modifiche (ad esempio in un’altra pagina a colori o nell’aspetto di un’annotazione), JBJ clona l’oggetto modificato per la sola occorrenza interessata lasciando invariati gli altri usi.
 
 ---
@@ -329,9 +335,9 @@ Per il nero ci sono due funzioni **separate**, ognuna con il suo interruttore e 
 - **Dove si trova**: Barra laterale › Pagina.
 - **Sottotitolo UI**: *Controlla e ricampiona come bitmap*.
 - **Valore predefinito**: **Disattivo**.
-- **Come funziona**: include nell’analisi anche le immagini in scala di grigi a **8 bit, 1 componente** (`DeviceGray`, `CalGray`, `ICCBased` a 1 canale) non compresse in JPEG/JPX.
-  - I pixel quasi neri (valori da **0 a 4** su 255) vengono separati come tratto puro, ricampionati a 1 bit alla risoluzione della stampante e disegnati come maschera stencil nera (`ImageMask`).
-  - I restanti livelli di grigio (da 5 a 255, con i pixel estratti sostituiti da bianco `255`) restano come immagine di fondo a 8 bit posizionata esattamente sotto la maschera (mantenendo orientamento e matrice originali anche su immagini ruotate).
+- **Come funziona**: individua automaticamente tra le immagini in scala di grigi a **8 bit, 1 componente** (`DeviceGray`, `CalGray`, `ICCBased` a 1 canale, non compresse JPEG/JPX) quelle che contengono tratto o fumetto (con pixel quasi neri da `0` a `4`), escludendo automaticamente le fotografie a tono continuo senza alterarle.
+  - I pixel quasi neri (`0..4` su `255`) vengono separati, ricampionati a 1 bit alla risoluzione della stampante (o mantenuti alla risoluzione corrente se solo i neri vanno regolati) e disegnati come maschera stencil (`ImageMask`). Su questa maschera vengono applicati regolarmente anche *Retino blue noise* e *Inchiostro K*; in caso di sovrastampa attiva (`/op` / `/OP`), JBJ evita `DeviceGray` e dipinge la maschera come solo nero CMYK (`0 0 0 K k`) preservando le lastre sottostanti.
+  - I restanti livelli di grigio (da `5` a `255`, con i pixel estratti sostituiti da bianco `255`) restano come immagine di fondo a 8 bit posizionata esattamente sotto la maschera (mantenendo orientamento e matrice originali anche su immagini ruotate).
   - Eventuali grigi compressi con JPEG (`DCTDecode`), JPX (`JPXDecode`), diversi da 8 bit o con spazi colore a più componenti vengono segnalati come non supportati e lasciati intatti.
 
 ---
@@ -360,6 +366,9 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Generali**:
 
 Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Avanzate**:
 
+- **Verifica conformità — Controlla pagine e immagini prima di salvare** (`conformanceCheck`):
+  - **Valore predefinito**: **Disattivo**.
+  - È lo stesso interruttore della sezione *Conformità* nella barra laterale (i due controlli restano sincronizzati). Per la descrizione completa dei due controlli eseguiti prima del salvataggio, consulta [Conformità](#37-conformità).
 - **Debug — Conserva la cartella di lavoro e il diario dettagliato** (`debug`):
   - **Valore predefinito**: **Disattivo**.
   - **Quando è disattivo**: JBJ lavora interamente in memoria senza creare cartelle temporanee su disco, e scrive nel file di log solo le righe sintetiche di avvio e fine lavoro.
@@ -370,9 +379,25 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Avanzate**:
       - `Page_<n>_<nome>.tiff` (risultato finale a 1 bit);
       - `Page_<n>_<nome>_G.tiff` (residuo grigio 8 bit per immagini separate con *Grigi che sono tratto*);
       - `Page_<n>_<nome>.blur_risk.tif` (mappa delle zone a rischio moiré usata da *Anti-aliasing massimo*; non viene creata con Copydot Toolkit);
-      - `Page_<n>_<nome>.pattern_risk.tif` (mappa di rischio moiré, generata quando è attivo il dithering *Decorr3*).
+      - `Page_<n>_<nome>.pattern_risk.tif` (mappa di rischio moiré, generata quando è attivo il dithering *Decorr3*);
+      - `Page_<n>_conformita_orig.tif`, `Page_<n>_conformita_out.tif` e `Page_<n>_conformita_diff.tif` (resi della pagina originale, della pagina elaborata e mappa delle differenze, salvati quando **Verifica conformità** e **Debug** sono entrambi attivi e la pagina `<n>` non supera uno dei controlli su sovrapposizioni, geometria o immagine).
 - **Diario — Mostra nel Finder** *(Mostra nella cartella su Windows e Linux)*: apre nel file manager di sistema il file `jbj.log` nella cartella dei log dell’applicazione (creandolo se non esiste ancora), con orario locale e fuso orario del sistema. Quando il file supera circa 2 MB, JBJ lo archivia automaticamente come `jbj.1.log`.
 - **Valori predefiniti — Ripristina…**: previa conferma, riporta tutte le opzioni di elaborazione e l’elenco delle stampanti ai valori iniziali. **Lingua**, **ultima cartella aperta** e **file recenti** vengono mantenuti.
+
+---
+
+### 3.7 Conformità
+
+#### Verifica conformità
+- **Dove si trova**: Barra laterale › Conformità (sottotitolo *Controlla testi, balloon e registro immagini*) e Impostazioni › Avanzate (*Controlla pagine e immagini prima di salvare*). I due interruttori sono sincronizzati.
+- **Valore predefinito**: **Disattivo**.
+- **Impatto sui tempi quando è disattivo**: quando l’interruttore è disattivato, la fase di verifica non viene eseguita e **non aggiunge alcun tempo di elaborazione**.
+- **Come funziona**: quando è attivo, prima del salvataggio (tra *Riscrittura pagine* e *Salvataggio*) JBJ esegue **due controlli indipendenti** su ogni pagina modificata. Le pagine lasciate intatte al byte (perché non richiedevano modifiche o perché contenenti formati a 1 bit non supportati) sono già garantite identiche all’originale:
+  1. **Controllo 1 — PDF e livelli sovrapposti**: isola testi, balloon bianchi coprenti, filetti, maschere di ritaglio, font e immagini a colori controllandoli al **singolo pixel (tolleranza zero)** rispetto alla pagina originale, e verifica l’ordine di sovrapposizione (*Z-order*) affinché i balloon restino bianchi e sopra la tavola.
+  2. **Controllo 2 — Combaciamento immagine reinserita**: verifica geometria, posizione, orientamento, specchiatura, polarità e corrispondenza visiva rispetto all’immagine originale. Il controllo è compatibile con *Retino blue noise*, *Inchiostro K*, *Converti in DeviceGray* e *Grigi che sono tratto*.
+- **Esito e diagnostica**:
+  - Se tutte le pagine modificate superano entrambi i controlli, JBJ salva il PDF e riporta nel riepilogo finale **«N pagine verificate»** *(«1 pagina verificata» per una sola pagina)*.
+  - Se anche una sola pagina non supera la verifica, scatta la regola **fail-fast**: JBJ si ferma prima del salvataggio indicando la pagina e il tipo di errore, senza scrivere alcun PDF su disco. I dettagli tecnici vengono registrati in `jbj.log`; se è attivo anche **Debug**, nella cartella `<nome_output>_jbj_debug/` vengono salvati `Page_<n>_conformita_orig.tif`, `Page_<n>_conformita_out.tif` e `Page_<n>_conformita_diff.tif`.
 
 ---
 
@@ -407,15 +432,18 @@ Nella tabella **Stampanti** (*Impostazioni › Stampanti*):
 ## 5. Formati supportati, limiti noti e file di configurazione
 
 - **Compressioni supportate per immagini al tratto (1 bit)**: `FlateDecode` (ZIP), `LZWDecode`, dati non compressi, `CCITTFaxDecode` Group 4 (`K < 0`) e Group 3 1-D (`K = 0`).
-- **Compressioni non supportate (lasciate intatte nel PDF)**:
-  - `JBIG2Decode`, `JPXDecode` (JPEG 2000), `DCTDecode` su immagini a 1 bit, oppure stream CCITT con `K > 0` o concatenati ad altri filtri.
-  - Immagini con maschere di trasparenza (`/SMask`) o maschere esplicite (`/Mask`), lasciate intatte così da non perdere mai la trasparenza.
-  - Con *Grigi che sono tratto* attivo, le immagini a colori o multicanale/tinte piatte (`DeviceRGB`, `DeviceCMYK`, `Separation`, ecc.) vengono ignorate del tutto, mentre le immagini in scala di grigi a 1 canale compresse in JPEG (`DCTDecode`) o `JPXDecode` oppure diverse da 8 bit vengono segnalate come non supportate e lasciate intatte.
-  - Tutte le immagini non decodificabili necessarie al ricampionamento o al retino blue noise vengono segnalate nell’avviso di analisi (*Cosa farà JBJ*) e nel riepilogo finale, e lasciate inalterate nel PDF di uscita.
+- **Compressioni e formati non supportati**:
+  - **Formati a 1 bit non supportati o trasformazioni con *shear* — pagina lasciata intatta al byte**: `JBIG2Decode`, `JPXDecode`, `DCTDecode` su immagini a 1 bit, stream CCITT con `K > 0`, `EncodedByteAlign true` o concatenati ad altri filtri, immagini a 1 bit con maschere di trasparenza (`/SMask`) o maschere esplicite (`/Mask`), nonché immagini trasformate con **inclinazione/deformazione non ortogonale (*shear*)**. Quando una pagina contiene almeno una di queste condizioni su un’immagine a 1 bit, per sicurezza JBJ lascia **l’intera pagina intatta al byte** (contenuti, risorse, Form e XObject condivisi inclusi, clonando automaticamente gli oggetti condivisi modificati dalle altre pagine) e avvisa espressamente sul numero di pagina sia in *Cosa farà JBJ* sia nel riepilogo finale.
+  - **Immagini in linea (`BI … EI`)**: eventuali bitmap incorporate come immagini in linea nello stream della pagina vengono sempre preservate byte per byte; JBJ le segnala in *Cosa farà JBJ* e nel riepilogo finale così l’operatore sa che non sono state ricampionate.
+  - **Motivi a tassello (*TilingPattern*)**: JBJ esplora anche i motivi *TilingPattern* (`PatternType 1`, sia colorati sia *stencil* non colorati), ricampiona le eventuali bitmap al tratto (e in scala di grigi al tratto, nei motivi colorati) e ne clona automaticamente il flusso quando il motivo è condiviso con pagine o contesti intatti; nei motivi non colorati (`PaintType 2`), per conformità allo standard PDF, non inserisce operatori colore ma applica il ricampionamento e gli eventuali fori del *Retino blue noise*.
+  - **Font Type 3, maschere morbide (`/SMask`) e annotazioni (`/AP`)**: eventuali immagini bitmap o in scala di grigi richiamate da glifi di font Type 3, maschere morbide `/SMask` o aspetti di annotazione restano intatte byte per byte e vengono conteggiate sia in *Cosa farà JBJ* sia nel riepilogo finale.
+  - **PDF con firma digitale**: se il PDF sorgente contiene una firma digitale o marca temporale, JBJ avvisa in *Cosa farà JBJ*, nel riepilogo finale e in `jbj.log` che la copia elaborata non manterrà valida la firma (mentre l’originale firmato resta intatto).
+  - **Formati non a 1 bit con *Grigi che sono tratto* attivo**: le immagini a colori o multicanale/tinte piatte (`DeviceRGB`, `DeviceCMYK`, `Separation`, ecc.) e le fotografie a tono continuo vengono ignorate, mentre le immagini in scala di grigi a 1 canale compresse in JPEG (`DCTDecode`) o `JPXDecode`, diverse da 8 bit (es. 4 bit) oppure con *shear* vengono lasciate intatte al byte e segnalate nel riepilogo.
+  - **Dati danneggiati o illeggibili**: stream di pagina, Form o immagini corrotte/troncate non vengono mai saltati silenziosamente — bloccano subito il processo indicando la pagina con errore e nessun PDF viene salvato.
 - **Dimensione del PDF di uscita**: le immagini ricampionate e i contenuti di pagina riscritti vengono compressi senza perdita (CCITT Group 4 o Flate per le immagini a 1 bit, Flate per i contenuti di pagina). Le immagini sostituite o tolte e i contenuti di pagina vecchi non vengono più salvati nel file, a meno che non siano ancora usati da un’altra pagina. Se il PDF originale usa gli *object stream* (la compressione degli oggetti introdotta con PDF 1.5), anche il file elaborato li usa. Immagini e contenuti non modificati restano come sono. Nel PDF non viene aggiunto nient’altro: la differenza di dimensione dipende solo dai pixel delle immagini. Il file elaborato può risultare più grande anche quando le immagini vengono leggermente rimpicciolite: ricampionando un retino, i bordi dei punti diventano meno regolari e si comprimono peggio (per esempio circa +9 % su un libro a fumetti ridotto da 1206 a 1200 dpi con Copydot). Cresce di più quando la risoluzione della stampante aumenta molto il numero di pixel.
 - **Form XObject condivisi e annidati**: se un Form XObject viene disegnato più volte con trasformazioni compatibili, JBJ ne elabora i pixel una sola volta (riportando il conteggio delle istanze condivise nel log); se invece le diverse istanze richiedono risoluzioni o rotazioni incompatibili, oppure la rimozione fuori taglio su una pagina e il mantenimento su un’altra, JBJ crea automaticamente varianti clonate per i soli usi interessati lasciando intatti gli altri usi e le annotazioni. Supporta l’annidamento fino a 24 livelli proteggendosi da riferimenti circolari.
 - **PDF protetti da password**: JBJ non supporta PDF cifrati o protetti da password.
-- **File delle impostazioni (`settings.json`)**: salvato in formato JSON nella cartella di configurazione dell’app del sistema operativo mediante scrittura atomica. Legge anche i file `settings.json` della vecchia versione Java ignorando le chiavi dismesse e riportando automaticamente eventuali valori fuori scala entro i limiti sicuri.
+- **File delle impostazioni (`settings.json`)**: salvato in formato JSON nella cartella di configurazione dell’app del sistema operativo mediante scrittura atomica. Legge anche i file `settings.json` della vecchia versione Java ignorando le chiavi dismesse e riportando automaticamente eventuali valori fuori scala entro i limiti sicuri. Ogni impostazione viene letta per conto suo: se una sola ha un valore non valido, torna al predefinito solo quella e le altre (stampanti, valore K…) restano come le avevi. Se il file non si legge affatto, JBJ riparte dai valori predefiniti. In entrambi i casi all’avvio compare un avviso in rosso sotto la barra degli strumenti (clicca per chiuderlo) e il file originale viene copiato accanto come `settings-damaged-<numero>.json` prima di essere sovrascritto; il percorso della copia compare passando il puntatore sull’avviso.
 
 ---
 
@@ -427,9 +455,15 @@ Nella tabella **Stampanti** (*Impostazioni › Stampanti*):
 | **Questo PDF non si può leggere: forse è danneggiato o non è un PDF.** | File corrotto, troncato o non valido. | Verifica che il file si apra correttamente in un lettore PDF o riesportalo. |
 | **Questo PDF non contiene pagine.** | Struttura pagine vuota o non valida. | Controlla il documento sorgente prima della prestampa. |
 | **Il file di destinazione è l’originale: scegli un altro nome con «Cambia…».** | Il percorso scelto coincide con il PDF di ingresso. | Premi **Cambia…** e scegli un nome diverso o un’altra cartella. |
-| **JBJ non è riuscito a elaborare un’immagine. Trovi i dettagli nel registro.** | Stream immagine danneggiato o parametri CCITT incoerenti. | Apri il diario da **Impostazioni › Avanzate** per identificare pagina e nome XObject. |
-| **JBJ non è riuscito ad aggiornare una pagina. Trovi i dettagli nel registro.** | Content stream della pagina non valido o riferimento mancante. | Consulta `jbj.log` in **Impostazioni › Avanzate** e rigenera la pagina dal software di impaginazione. |
-| **Impossibile salvare il PDF. Controlla lo spazio libero e scegli una cartella in cui puoi scrivere.** | Disco pieno o permessi di scrittura mancanti nella cartella di destinazione. | Libera spazio su disco oppure usa **Cambia…** per salvare in un’altra cartella. |
+| **Errore: la pagina N non è leggibile o contiene un errore. Elaborazione bloccata.** / **Errore nella pagina N: contenuto non leggibile o danneggiato. Nessun PDF salvato (dettagli nel registro).** | Content stream della pagina o di un Form XObject sintatticamente non valido, troncato, con stream compresso corrotto o risorsa mancante. | Apri il diario (`jbj.log`) da **Impostazioni › Avanzate** e rigenera la pagina dal software di impaginazione. |
+| **Errore nella pagina N: un’immagine è danneggiata o non leggibile. Nessun PDF salvato (dettagli nel registro).** / **JBJ non è riuscito a elaborare un’immagine…** | Stream immagine corrotto, troncato o con parametri CCITT incoerenti alla pagina indicata. | Verifica o riesporta l’immagine alla pagina indicata; i dettagli tecnici sono in `jbj.log` (**Impostazioni › Avanzate**). |
+| **JBJ non è riuscito ad aggiornare una pagina. Trovi i dettagli nel registro.** | Errore strutturale o di auto-verifica pre-salvataggio durante la riscrittura di una pagina o di un Form. | Consulta `jbj.log` in **Impostazioni › Avanzate** e rigenera la pagina dal software di impaginazione. |
+| **Verifica di conformità non superata nella pagina N: testi, balloon o elementi sovrapposti risultano alterati o spostati. Nessun PDF salvato.** | Il Controllo 1 di conformità ha rilevato differenze al pixel su testi, balloon bianchi coprenti, filetti, maschere di ritaglio, font, immagini a colori oppure nell’ordine di sovrapposizione (*Z-order*) della pagina N. | Controlla `jbj.log` da **Impostazioni › Avanzate** oppure attiva **Debug** e riesegui il lavoro per ispezionare `Page_<n>_conformita_orig.tif`, `Page_<n>_conformita_out.tif` e `Page_<n>_conformita_diff.tif` in `<nome_output>_jbj_debug/`. |
+| **Verifica di conformità non superata nella pagina N: l’immagine ricampionata non combacia con l’originale per posizione o orientamento. Nessun PDF salvato.** | Il Controllo 2 di conformità ha rilevato una mancata corrispondenza di geometria, posizione, orientamento, specchiatura, polarità o resa visiva tra l’immagine reinserita e l’originale nella pagina N. | Controlla `jbj.log` da **Impostazioni › Avanzate** oppure attiva **Debug** e riesegui il lavoro per ispezionare `Page_<n>_conformita_*.tif` (`orig`, `out`, `diff`) in `<nome_output>_jbj_debug/`. |
+| **Impossibile eseguire la verifica di conformità. Nessun PDF salvato (dettagli nel registro).** | Errore interno di serializzazione o rasterizzazione durante la verifica di conformità prima del salvataggio. | Apri il diario (`jbj.log`) da **Impostazioni › Avanzate** per verificare il dettaglio dell’errore e controlla l’integrità del PDF sorgente. |
+| **Spazio su disco insufficiente: servono circa N MB/GB, liberi M MB/GB.** | Il volume della cartella di destinazione non ha spazio per il PDF elaborato. | Libera spazio oppure usa **Cambia…** per salvare su un altro disco. |
+| **Impossibile salvare il PDF. Controlla lo spazio libero e scegli una cartella in cui puoi scrivere.** | Permessi di scrittura mancanti nella cartella di destinazione, oppure il disco si è riempito durante il salvataggio. | Usa **Cambia…** per salvare in un’altra cartella o libera spazio. |
+| **Le impostazioni salvate non si potevano leggere / Alcune impostazioni salvate non erano valide…** *(avviso all’avvio)* | Il file `settings.json` è danneggiato o contiene valori non validi (per esempio modificato a mano). | Controlla stampanti e opzioni nelle Impostazioni; la copia del file originale è indicata passando il puntatore sull’avviso. |
 | **C’è già un’elaborazione in corso.** | Un altro lavoro non ha ancora finito o è in fase di arresto. | Attendi il termine o la conferma di interruzione prima di riavviare. |
 | **Impossibile salvare le impostazioni / mostrare il registro.** | Permessi mancanti sulla cartella di configurazione o dei log dell’utente. | Verifica i permessi della cartella applicativa nel sistema operativo. |
 

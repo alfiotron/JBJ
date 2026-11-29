@@ -2,6 +2,7 @@
 //! PDF analysis and the processing job (resample, remove, write the new PDF).
 
 mod menu;
+pub mod disk;
 pub mod imaging;
 pub mod job;
 pub mod log;
@@ -55,6 +56,8 @@ fn log_dir(app: &AppHandle) -> Option<PathBuf> {
 pub struct AppState {
     settings: Mutex<Settings>,
     path: PathBuf,
+    /// What the settings file lost at startup, until the main window has shown it.
+    load_issue: Mutex<Option<settings::LoadIssue>>,
 }
 
 fn settings_path(app: &AppHandle) -> PathBuf {
@@ -205,7 +208,7 @@ struct ScanProgress {
 }
 
 /// Reads the PDF and decides what to do with each image (nothing is written).
-/// Errors are short codes the UI translates: "encrypted", "noPages", "cancelled", "open: …".
+/// Errors are short codes the UI translates: "encrypted", "noPages", "cancelled", "unreadablePage: …", "open: …".
 #[tauri::command]
 async fn analyze_pdf(app: AppHandle, path: String) -> Result<Analysis, String> {
     let (gen_id, cancel) = cancel_active_analysis(&app);
@@ -245,7 +248,7 @@ async fn analyze_pdf(app: AppHandle, path: String) -> Result<Analysis, String> {
 }
 
 /// Processes the PDF and writes `output`. Resolves with the summary; errors are
-/// "cancelled", "busy" or "<code>: <detail>" (codes: encrypted, noPages, open, image, rewrite, write, sameFile).
+/// "cancelled", "busy" or "<code>: <detail>" (codes: encrypted, noPages, open, unreadablePage, image, rewrite, write, sameFile, noSpace).
 #[tauri::command]
 async fn start_job(app: AppHandle, path: String, output: String) -> Result<job::Summary, String> {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -293,6 +296,24 @@ fn cancel_job(app: AppHandle) {
     }
 }
 
+/// What the settings file lost at startup (shown once: later calls get None).
+#[tauri::command]
+fn take_settings_issue(app: AppHandle) -> Option<settings::LoadIssue> {
+    app.state::<AppState>().load_issue.lock().unwrap().take()
+}
+
+/// True if something already exists at `path` (the automatic output name).
+#[tauri::command]
+fn output_exists(path: String) -> bool {
+    std::path::Path::new(&path).exists()
+}
+
+/// `path`, or the first free `name (2).pdf`, `name (3).pdf`… next to it.
+#[tauri::command]
+fn free_output_path(path: String) -> String {
+    disk::free_output_path(std::path::Path::new(&path)).display().to_string()
+}
+
 /// Shows a file or folder in the Finder / Explorer.
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) -> Result<(), String> {
@@ -329,9 +350,12 @@ pub fn run() {
         .manage(MenuState::default())
         .setup(|app| {
             let path = settings_path(app.handle());
-            let loaded = Settings::load(&path);
+            let (loaded, load_issue) = Settings::load_checked(&path);
+            if let Some(issue) = &load_issue {
+                log::Log::open(log_dir(app.handle()).as_deref(), false).line(&format!("settings file {}: {issue:?}", path.display()));
+            }
             apply_menu(app.handle(), &loaded).map_err(std::io::Error::other)?;
-            app.manage(AppState { settings: Mutex::new(loaded), path });
+            app.manage(AppState { settings: Mutex::new(loaded), path, load_issue: Mutex::new(load_issue) });
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -370,7 +394,10 @@ pub fn run() {
             start_job,
             cancel_job,
             reveal,
-            reveal_log
+            reveal_log,
+            take_settings_issue,
+            output_exists,
+            free_output_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running JBJ");

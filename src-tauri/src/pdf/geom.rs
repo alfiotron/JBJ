@@ -75,6 +75,18 @@ impl Affine {
     pub fn scaling_y(self) -> f64 {
         if self.c != 0.0 { (self.c * self.c + self.d * self.d).sqrt() } else { self.d }
     }
+
+    /// True when the linear part is skewed/sheared (non-orthogonal axes) or degenerate.
+    pub fn has_shear(self) -> bool {
+        let ux = (self.a * self.a + self.b * self.b).sqrt();
+        let uy = (self.c * self.c + self.d * self.d).sqrt();
+        if !ux.is_finite() || !uy.is_finite() || ux <= 1e-9 || uy <= 1e-9 {
+            return true;
+        }
+        let cos_axes = (self.a * self.c + self.b * self.d).abs() / (ux * uy);
+        let sin_axes = (self.a * self.d - self.b * self.c).abs() / (ux * uy);
+        cos_axes > 0.002 || sin_axes < 1e-6
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -165,5 +177,20 @@ mod tests {
     fn placed_bounds() {
         let r = Rect::placed(Affine::new(100.0, 0.0, 0.0, -50.0, 10.0, 60.0));
         assert_eq!(r, Rect { min_x: 10.0, min_y: 10.0, max_x: 110.0, max_y: 60.0 });
+    }
+
+    #[test]
+    fn detects_shear_and_allows_anisotropic_rotations() {
+        assert!(!Affine::new(100.0, 0.0, 0.0, 100.0, 10.0, 20.0).has_shear());
+        assert!(!Affine::new(0.0, 72.0, -144.0, 0.0, 0.0, 0.0).has_shear());
+        assert!(!Affine::new(-72.0, 0.0, 0.0, -72.0, 0.0, 0.0).has_shear());
+        let th = 37.0f64.to_radians();
+        let (sx, sy) = (120.0, 60.0);
+        let rot_aniso = Affine::new(sx * th.cos(), sx * th.sin(), -sy * th.sin(), sy * th.cos(), 50.0, 80.0);
+        assert!(!rot_aniso.has_shear());
+
+        assert!(Affine::new(115.2, 0.0, 70.0, 115.2, 50.0, 60.0).has_shear());
+        assert!(Affine::new(100.0, 5.0, 0.0, 100.0, 0.0, 0.0).has_shear());
+        assert!(Affine::new(0.0, 0.0, 0.0, 100.0, 0.0, 0.0).has_shear());
     }
 }

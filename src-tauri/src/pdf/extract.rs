@@ -112,11 +112,20 @@ pub fn unsupported_pixel_format(
                 .join("+");
             return Some(label);
         }
-        let k = decode_parms(doc, d, 0)
+        let dp = decode_parms(doc, d, 0);
+        let k = dp
+            .as_ref()
             .and_then(|p| p.get(b"K").ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok()))
             .unwrap_or(0);
         if k > 0 {
             return Some("CCITT K>0".into());
+        }
+        let byte_align = dp
+            .as_ref()
+            .and_then(|p| p.get(b"EncodedByteAlign").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()))
+            .unwrap_or(false);
+        if k < 0 && byte_align {
+            return Some("CCITT ByteAlign".into());
         }
         return None;
     }
@@ -180,8 +189,8 @@ fn ccitt_decode(doc: &Document, data: &[u8], parms: Option<&Dictionary>, width: 
         } else {
             return Err(ExtractError::Unsupported("CCITT K>0".into()));
         };
-        if ok.is_none() && row == 0 {
-            return Err(ExtractError::Damaged("CCITT stream".into()));
+        if (k < 0 && ok.is_none()) || row < height as usize {
+            return Err(ExtractError::Damaged(format!("CCITT stream truncated at row {row} of {height}")));
         }
     }
     Ok(out)
@@ -202,7 +211,7 @@ fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32) -> 
             if let Some(unknown) = f.iter().find(|x| !is_supported_stream_filter(x)) {
                 return Err(ExtractError::Unsupported(unknown.clone()));
             }
-            stream.decompressed_content().map_err(|e| ExtractError::Damaged(e.to_string()))
+            super::content::stream_bytes(doc, stream).map_err(ExtractError::Damaged)
         }
     }
 }
@@ -235,7 +244,7 @@ pub fn empty_bit(doc: &Document, d: &Dictionary, cs: Option<&ColorSpaceInfo>, is
                     }
                     let v = &lookup[off..off + n];
                     match (base.as_str(), n) {
-                        ("Separation", 1) => v[0] as f32 / 255.0,
+                        ("Separation" | "Separation:Black", 1) => v[0] as f32 / 255.0,
                         (_, 1) => 1.0 - v[0] as f32 / 255.0,
                         (_, 3) => 1.0 - (0.2126 * v[0] as f32 + 0.7152 * v[1] as f32 + 0.0722 * v[2] as f32) / 255.0,
                         (_, 4) => ((v[0] as u32 + v[1] as u32 + v[2] as u32 + v[3] as u32) as f32 / (4.0 * 255.0)).min(1.0),
@@ -261,11 +270,11 @@ pub fn bitmap(doc: &Document, stream: &Stream, cs: Option<&ColorSpaceInfo>, is_s
         return Err(ExtractError::Damaged("image without size".into()));
     }
     let mut data = decoded_samples(doc, stream, width, height)?;
-    let need = Bitmap::bytes_per_row(width) * height as usize;
+    let need = Bitmap::bytes_per_row(width)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ExtractError::Damaged("image dimensions overflow".into()))?;
     if data.len() < need {
-        // short streams: pad with the empty value, like most viewers
-        let pad = if empty_bit(doc, d, cs, is_stencil) == 1 { 0xFF } else { 0x00 };
-        data.resize(need, pad);
+        return Err(ExtractError::Damaged(format!("truncated bitmap data ({} of {need} bytes)", data.len())));
     }
     data.truncate(need);
     // emptyBit 0 → bit 0 is paper → WhiteIsZero (0); emptyBit 1 → BlackIsZero (1)
@@ -288,6 +297,9 @@ pub fn gray8_with_cs(
     let d = &stream.dict;
     let width = int_of(doc, d, b"Width").unwrap_or(0).unsigned_abs() as u32;
     let height = int_of(doc, d, b"Height").unwrap_or(0).unsigned_abs() as u32;
+    if width == 0 || height == 0 {
+        return Err(ExtractError::Damaged("grayscale image without size".into()));
+    }
     let bits = int_of(doc, d, b"BitsPerComponent").unwrap_or(8);
     if bits != 8 {
         return Err(ExtractError::Unsupported(format!("{bits}-bit grayscale")));
@@ -299,11 +311,66 @@ pub fn gray8_with_cs(
         return Err(ExtractError::Unsupported("grayscale in a non-gray color space".into()));
     }
     let mut px = decoded_samples(doc, stream, width, height)?;
-    px.resize(width as usize * height as usize, 255);
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ExtractError::Damaged("grayscale dimensions overflow".into()))?;
+    if px.len() < need {
+        return Err(ExtractError::Damaged(format!("truncated grayscale data ({} of {need} bytes)", px.len())));
+    }
+    px.truncate(need);
     if matches!(decode_array(doc, d), Some((d0, d1)) if d0 > d1) {
         px.iter_mut().for_each(|v| *v = 255 - *v);
     }
     Ok((width, height, px))
+}
+
+/// Decodes an image stream only to verify it is neither truncated nor corrupt.
+pub fn verify_image_stream(
+    doc: &Document,
+    stream: &Stream,
+    is_bitmap: bool,
+    is_stencil: bool,
+    resolved_cs: Option<&ColorSpaceInfo>,
+    resources: Option<&Dictionary>,
+) -> Result<(), ExtractError> {
+    if is_bitmap {
+        bitmap(doc, stream, resolved_cs, is_stencil).map(|_| ())
+    } else {
+        gray8_with_cs(doc, stream, resolved_cs, resources).map(|_| ())
+    }
+}
+
+/// Heuristic for "Grigi che sono tratto" (`grayscale` mode): requires at least some near-black
+/// ink (`0..=4`) and rejects continuous-tone photographs whose histogram spreads smoothly across
+/// midtones without dominant B/W paper/ink.
+pub fn is_grayscale_line_art_pixels(px: &[u8]) -> bool {
+    if px.is_empty() {
+        return false;
+    }
+    let mut hist = [0usize; 256];
+    for &v in px {
+        hist[v as usize] += 1;
+    }
+    let black_ink: usize = hist[0..=4].iter().sum();
+    if black_ink == 0 {
+        return false;
+    }
+    let total = px.len();
+    let bw: usize = hist[0..=15].iter().sum::<usize>() + hist[240..=255].iter().sum::<usize>();
+    let min_bin = (total / 2000).max(1);
+    let distinct_midtones = hist[16..=239].iter().filter(|&&c| c >= min_bin).count();
+    !(distinct_midtones >= 64 && (bw as f64 / total as f64) < 0.75)
+}
+
+/// Reads an 8-bit grayscale stream and checks whether it contains extractable line art.
+pub fn is_grayscale_line_art(
+    doc: &Document,
+    stream: &Stream,
+    resolved_cs: Option<&ColorSpaceInfo>,
+    resources: Option<&Dictionary>,
+) -> Result<bool, ExtractError> {
+    let (_, _, px) = gray8_with_cs(doc, stream, resolved_cs, resources)?;
+    Ok(is_grayscale_line_art_pixels(&px))
 }
 
 #[cfg(test)]
@@ -385,5 +452,23 @@ mod tests {
         assert_eq!(unsupported_pixel_format(&doc, &with_mask, true, false, 1, None).as_deref(), Some("Mask"));
         // Stencil mask itself ignores /Mask check
         assert_eq!(unsupported_pixel_format(&doc, &with_mask, true, true, 1, None), None);
+    }
+
+    #[test]
+    fn distinguishes_grayscale_line_art_from_continuous_photos() {
+        let line_art: Vec<u8> = (0..10_000).map(|i| match i % 10 { 0 | 1 => 0, 2 | 3 => 140, _ => 255 }).collect();
+        assert!(is_grayscale_line_art_pixels(&line_art));
+        assert!(is_grayscale_line_art_pixels(&[0u8; 64]));
+
+        let no_black: Vec<u8> = (12..=240u8).cycle().take(4096).collect();
+        assert!(!is_grayscale_line_art_pixels(&no_black));
+
+        // Continuous-tone gradient with tiny noise in darks (1% in 0..=4, 90% smooth midtones)
+        let mut photo: Vec<u8> = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let v = if i < 50 { (i % 5) as u8 } else { 20 + (i % 200) as u8 };
+            photo.push(v);
+        }
+        assert!(!is_grayscale_line_art_pixels(&photo));
     }
 }

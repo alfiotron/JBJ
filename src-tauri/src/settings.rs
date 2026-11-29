@@ -14,6 +14,25 @@ pub const MIN_DPI: f64 = 50.0;
 pub const MAX_DPI: f64 = 5000.0;
 pub const MAX_RECENT_FILES: usize = 10;
 
+/// What could not be read back from the settings file (shown once to the operator).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadIssue {
+    /// The file could not be read or is not JSON: every setting is back to its default.
+    pub unreadable: bool,
+    /// Keys whose value had the wrong type: those settings are back to their default.
+    pub fields: Vec<String>,
+    /// Copy of the original file, kept before it is overwritten by the next save.
+    pub backup: Option<String>,
+}
+
+/// Copies the settings file aside as `settings-damaged-<unix seconds>.json`.
+fn backup_copy(path: &Path) -> Option<String> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let dest = path.with_file_name(format!("settings-damaged-{secs}.json"));
+    fs::copy(path, &dest).ok().map(|_| dest.display().to_string())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Printer {
     pub name: String,
@@ -90,6 +109,10 @@ pub struct Settings {
 
     // ── Advanced (new) ──
     pub debug: bool,
+    /// Prepress conformance check (new, off by default): before saving, render the original
+    /// and the processed pages with an independent rasterizer and refuse the output if
+    /// texts / vector art changed or a resampled image moved.
+    pub conformance_check: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +143,7 @@ impl Default for Settings {
             rewrite_black: false,
             device_gray: false,
             debug: false,
+            conformance_check: false,
         }
     }
 }
@@ -207,18 +231,64 @@ impl Settings {
 
     /// Reads the file; a missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Self {
-        let text = fs::read_to_string(path).ok();
-        let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default();
+        Self::load_checked(path).0
+    }
+
+    /// Reads the file key by key: a value of the wrong type drops only that key, not the
+    /// whole file. When something is lost (unreadable file, rejected keys) the original is
+    /// copied next to it first, and the issue is returned so the operator can be told.
+    pub fn load_checked(path: &Path) -> (Self, Option<LoadIssue>) {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+            Err(_) => {
+                let s = Settings::default();
+                let backup = backup_copy(path);
+                if backup.is_some() {
+                    let _ = s.save(path);
+                }
+                return (s, Some(LoadIssue { unreadable: true, fields: vec![], backup }));
+            }
+        };
+        let Some(file) = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.as_object().cloned()) else {
+            let s = Settings::default();
+            let backup = backup_copy(path);
+            if backup.is_some() {
+                let _ = s.save(path);
+            }
+            return (s, Some(LoadIssue { unreadable: true, fields: vec![], backup }));
+        };
+        let mut value = serde_json::to_value(Settings::default()).expect("defaults serialize");
+        let mut rejected: Vec<String> = Vec::new();
+        for (k, v) in &file {
+            let obj = value.as_object_mut().expect("settings object");
+            let previous = obj.insert(k.clone(), v.clone());
+            if serde_json::from_value::<Settings>(value.clone()).is_err() {
+                let obj = value.as_object_mut().expect("settings object");
+                match previous {
+                    Some(p) => obj.insert(k.clone(), p),
+                    None => obj.remove(k),
+                };
+                rejected.push(k.clone());
+            }
+        }
+        let mut s: Settings = serde_json::from_value(value).expect("checked key by key");
         // "Inchiostro K" has its own switch now. Files without it: in the Java tool (no
         // "printers" key) the black level worked only with "lighten solid blacks" on; in JBJ
         // 0.2.1 it worked whenever it was below 100 %.
-        let json = text.as_deref().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
-        if let Some(v) = json.filter(|v| v.get("rewriteBlack").is_none()) {
-            let from_java = v.get("printers").is_none();
+        if !file.contains_key("rewriteBlack") {
+            let from_java = !file.contains_key("printers");
             s.rewrite_black = s.mask_black_level < 0.99 && (!from_java || s.lighten_solid_blacks);
         }
         s.sanitize();
-        s
+        let issue = (!rejected.is_empty()).then(|| {
+            let backup = backup_copy(path);
+            if backup.is_some() {
+                let _ = s.save(path);
+            }
+            LoadIssue { unreadable: false, fields: rejected, backup }
+        });
+        (s, issue)
     }
 
     /// Writes atomically (temporary file + rename), so a crash never leaves a half-written file.
@@ -283,6 +353,10 @@ mod tests {
         assert_eq!(s.black_relief_min_solid_area_pixels, 1200);
         assert_eq!(s.algorithm, "copydot");
         assert_eq!(s.dither_mode, "bluenoise");
+        assert!(!s.conformance_check, "conformance check is opt-in");
+        // older settings files have no key: off
+        let old: Settings = serde_json::from_value(json!({ "debug": true })).unwrap();
+        assert!(!old.conformance_check);
     }
 
     #[test]
@@ -298,9 +372,12 @@ mod tests {
         s.printers.push(Printer::new("Test", 720.0, 360.0));
         s.selected_printer = 8;
         s.debug = true;
+        s.conformance_check = true;
         s.language = "en".into();
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
+        assert!(Settings::load(&path).conformance_check);
+        assert_eq!(serde_json::to_value(&s).unwrap()["conformanceCheck"], json!(true));
         assert!(!path.with_extension("json.tmp").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -343,11 +420,46 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_gives_defaults() {
+    fn corrupt_file_gives_defaults_and_a_backup() {
         let path = temp_file("corrupt");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "{ not json").unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
+        let (s, issue) = Settings::load_checked(&path);
+        assert_eq!(s, Settings::default());
+        let issue = issue.expect("issue reported");
+        assert!(issue.unreadable);
+        assert_eq!(fs::read_to_string(issue.backup.unwrap()).unwrap(), "{ not json");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// One value of the wrong type loses only that setting: printers and K value survive.
+    #[test]
+    fn wrong_typed_key_drops_only_that_key() {
+        let path = temp_file("one-bad-key");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = json!({
+            "printers": [{ "name": "Indigo mia", "x": 812.8, "y": 812.8 }],
+            "maskBlackLevel": 0.8,
+            "rewriteBlack": true,
+            "debug": "sì",
+        });
+        fs::write(&path, text.to_string()).unwrap();
+        let (s, issue) = Settings::load_checked(&path);
+        assert_eq!(s.printers, vec![Printer::new("Indigo mia", 812.8, 812.8)]);
+        assert!((s.mask_black_level - 0.8).abs() < 1e-6 && s.rewrite_black);
+        assert!(!s.debug);
+        let issue = issue.expect("issue reported");
+        assert_eq!((issue.unreadable, issue.fields.clone()), (false, vec!["debug".to_string()]));
+        assert!(issue.backup.is_some());
+        // a clean file reports nothing
+        assert!(Settings::load_checked(&path).1.is_none());
+        let backups: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("settings-damaged-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "should back up only once after rewriting sanitized settings");
+        assert!(Settings::load_checked(&temp_file("missing")).1.is_none());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -402,13 +514,14 @@ mod tests {
 
     #[test]
     fn reset_keeps_language_folder_and_recent() {
-        let mut s = Settings { language: "en".into(), last_path: "/x".into(), recent_files: vec!["/a.pdf".into()], debug: true, ..Settings::default() };
+        let mut s = Settings { language: "en".into(), last_path: "/x".into(), recent_files: vec!["/a.pdf".into()], debug: true, conformance_check: true, ..Settings::default() };
         s.printers.truncate(2);
         let r = s.reset();
         assert_eq!(r.language, "en");
         assert_eq!(r.last_path, "/x");
         assert_eq!(r.recent_files, vec!["/a.pdf"]);
         assert!(!r.debug);
+        assert!(!r.conformance_check);
         assert_eq!(r.printers.len(), 8);
     }
 

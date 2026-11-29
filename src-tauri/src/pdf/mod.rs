@@ -3,6 +3,7 @@
 
 pub mod color;
 pub mod colorspace;
+pub mod conform;
 pub mod content;
 pub mod extract;
 pub mod geom;

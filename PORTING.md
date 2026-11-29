@@ -69,3 +69,9 @@ Source: Legato source site `JBJ` (read-only). Excluded: `*_old.java`, `Imagemagi
 
 ## Change — CCITT G4 encoder
 - [x] `imaging/g4.rs`: own T.6 encoder replacing the `fax` crate's (still used to decode). Each row takes the cheapest valid mode sequence (shortest path over the changing elements: pass when b2 < a1, vertical when |a1 − b1| ≤ 3, horizontal always), not the textbook greedy order. On a real 204-page book (370 G4 masks): 3.75 % smaller than the stored streams (the `fax` encoder was 3.25 % larger), round trip identical on every image, about 0.07 s per 7000×10000 image. Copydot job at 1200 dpi: 552 → 521 MB.
+
+## Change — production safety
+- [x] Existing automatic output: the main window asks **Replace** / **Keep Both** (`output_exists`, `free_output_path` → `name (2).pdf`, `disk::free_output_path`); paths from Save As are already confirmed by the system dialog.
+- [x] Settings read key by key (`Settings::load_checked`): a wrong-typed value drops only that key; unreadable file → defaults. The original is copied to `settings-damaged-<secs>.json` and the main window shows a persistent warning (`take_settings_issue`), with operator labels for the keys.
+- [x] Unreadable content: the scan also reads every stream with `pdf/content.rs` and requires the same `Do` list as lopdf (`content::same_draws`; lopdf may stop early without an error). Otherwise the stream is not walked, the page is listed (`ScanResult::unreadable_pages`, `Summary::unreadable_pages`), shown after the analysis and in the summary, and the job goes on instead of failing at the rewrite.
+- [x] Disk: free space checked before the job (≥ input size) and before saving (estimated output size) → `noSpace` error with GB needed / free (`disk::available_space`: `statvfs` / `GetDiskFreeSpaceExW`); the temporary file is `sync_all`-ed before the rename.
