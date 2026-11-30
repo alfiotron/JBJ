@@ -716,8 +716,8 @@ fn sheared_1bit_page_stays_untouched_byte_for_byte() {
     }
 }
 
-/// A real refusal through the whole job: page 2 has a 1-bit DeviceRGB bitmap whose custom
-/// /Decode paints mid-gray ink `[0.45 1 0.45 1 0.45 1]`. Enabling DeviceGray normalizes black
+/// A real refusal through the whole job: page 2 has a 1-bit DeviceGray bitmap whose custom
+/// /Decode paints mid-gray ink `[0.45 1]`. Enabling DeviceGray normalizes black
 /// to full 100 % ink, so hayro detects the tonal shift on page 2 and blocks saving: no output
 /// PDF exists on disk, while the diagnostic TIFFs for page 2 are written in `_jbj_debug/`.
 #[test]
@@ -731,8 +731,8 @@ fn refused_job_leaves_no_output_pdf() {
     let tinted = doc.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Image", "Width" => SIDE as i64, "Height" => SIDE as i64,
-            "BitsPerComponent" => 1, "ColorSpace" => "DeviceRGB",
-            "Decode" => vec![0.45f32.into(), 1.0f32.into(), 0.45f32.into(), 1.0f32.into(), 0.45f32.into(), 1.0f32.into()],
+            "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray",
+            "Decode" => vec![0.45f32.into(), 1.0f32.into()],
         },
         pack(SIDE, 0, |x, y| manga_black(x, y, SIDE)),
     ));
@@ -976,4 +976,383 @@ fn colored_and_uncolored_tiling_patterns_resample_and_pass_conformance() {
             }
         }
     }
+}
+
+// ───────────────────────────── 4. phase 2: removals in shared forms, in-place colour, removed ink ─────────────────────────────
+
+/// One-page-per-content document over the manga artwork; returns the input path.
+fn write_pages(dir: &TempDir, name: &str, build: impl FnOnce(&mut Document, ObjectId, ObjectId) -> Vec<ObjectId>) -> PathBuf {
+    let path = dir.path(name);
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    let font = helvetica(&mut doc);
+    let kids = build(&mut doc, pages, font);
+    finish_document(&mut doc, pages, &kids);
+    doc.save(&path).expect("save sample");
+    path
+}
+
+/// A form drawn inside the trim box on page 1 and in the bleed on page 2: the job splits it,
+/// removes the draw on page 2 only, and the expected original copies the form for that use.
+#[test]
+fn e2e_removal_inside_a_shared_form_is_verified() {
+    let dir = TempDir::new("shared-form-removal");
+    let input = write_pages(&dir, "forma.pdf", |doc, pages, font| {
+        let side = 400usize; // 48 pt = 600 dpi
+        let art = doc.add_object(gray_image_1bit(side, pack(side, 0, |x, y| manga_black(x, y, side))));
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 48.into(), 48.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Art" => art } },
+            },
+            b"q 48 0 0 48 0 0 cm /Art Do Q".to_vec(),
+        ));
+        let p1 = add_page(doc, pages, &format!("q 1 0 0 1 60 60 cm /Fm Do Q {E2E_BALLOON}"), dictionary! { "Fm" => form }, font);
+        let p2 = add_page(doc, pages, &format!("q 1 0 0 1 -38 120 cm /Fm Do Q {E2E_BALLOON}"), dictionary! { "Fm" => form }, font);
+        vec![p1, p2]
+    });
+    let output = dir.path("Processed_forma.pdf");
+    let s = e2e_settings(1200.0, 1200.0);
+    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (1, 1, 2), "{sum:?}");
+    assert!(output.is_file());
+}
+
+/// A stencil already at the printer resolution whose black only changes (K value, DeviceGray):
+/// changed in place, now verified like a replaced draw.
+#[test]
+fn e2e_in_place_colour_change_is_verified() {
+    let dir = TempDir::new("in-place");
+    let input = write_pages(&dir, "colore.pdf", |doc, pages, font| {
+        let side = 600usize; // 36 pt = 1200 dpi: no resample
+        let mk = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64, "Height" => side as i64, "ImageMask" => true },
+            pack(side, 0, |x, y| manga_black(x, y, side)),
+        ));
+        let p1 = add_page(doc, pages, &format!("q 0 0 0 1 k 36 0 0 36 60 60 cm /Mk Do Q {E2E_BALLOON}"), dictionary! { "Mk" => mk }, font);
+        vec![p1]
+    });
+    for (label, s) in [
+        ("K 85", Settings { rewrite_black: true, mask_black_level: 0.85, ..e2e_settings(1200.0, 1200.0) }),
+        ("DeviceGray + K 85", Settings { rewrite_black: true, mask_black_level: 0.85, device_gray: true, ..e2e_settings(1200.0, 1200.0) }),
+    ] {
+        let tag = label.replace(' ', "_").replace('+', "");
+        let output = dir.path(&format!("Processed_{tag}.pdf"));
+        let log_dir = dir.path(&format!("log_{tag}"));
+        let log = Log::open(Some(&log_dir), false);
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &log, &|_| {})
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!((sum.resampled, sum.verified_pages), (0, 1), "{label}: {sum:?}");
+        assert!(sum.recolored + sum.device_gray >= 1, "{label}: {sum:?}");
+        // the in-place draw went through check 2B
+        let text = std::fs::read_to_string(log_dir.join("jbj.log")).expect("job log");
+        assert!(text.contains("1 replaced draw(s)") && text.contains("conformance 2B lowest correlation"), "{label}: {text}");
+    }
+}
+
+/// An image 80 % in the bleed is removed as "outside the trim box", but its other 20 % prints
+/// solid black inside it: the removal would take printed ink with it, the job is refused.
+#[test]
+fn e2e_removal_with_ink_inside_the_trim_box_is_refused() {
+    let dir = TempDir::new("removed-ink");
+    let input = write_pages(&dir, "striscia.pdf", |doc, pages, font| {
+        let art = doc.add_object(gray_image_1bit(SIDE, pack(SIDE, 0, |x, y| manga_black(x, y, SIDE))));
+        let solid = doc.add_object(gray_image_1bit(400, pack(400, 0, |_, _| true)));
+        // 40 pt wide from x = −22: 8 pt inside the trim box (10 pt), 32 pt outside
+        let content = format!("q {SIDE_PT} 0 0 {SIDE_PT} 60 60 cm /Im0 Do Q q 40 0 0 100 -22 100 cm /St Do Q {E2E_BALLOON}");
+        vec![add_page(doc, pages, &content, dictionary! { "Im0" => art, "St" => solid }, font)]
+    });
+    let output = dir.path("Processed_striscia.pdf");
+    let s = e2e_settings(1200.0, 1200.0);
+    match run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}) {
+        Err(JobError::Failed(code, detail)) => assert_eq!(code, "conformanceRemoval", "{detail}"),
+        other => panic!("expected a removal refusal, got {other:?}"),
+    }
+    assert!(!output.exists(), "no output PDF after a refusal");
+}
+
+// ───────────────────────────── 5. phase 2: shared-form shapes and strong black settings ─────────────────────────────
+
+fn art_form(doc: &mut Document, with_resources: bool) -> (ObjectId, ObjectId) {
+    let side = 400usize; // 48 pt = 600 dpi
+    let art = doc.add_object(gray_image_1bit(side, pack(side, 0, |x, y| manga_black(x, y, side))));
+    let mut d = dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 48.into(), 48.into()] };
+    if with_resources {
+        d.set("Resources", dictionary! { "XObject" => dictionary! { "Art" => art } });
+    }
+    (doc.add_object(Stream::new(d, b"q 48 0 0 48 0 0 cm /Art Do Q".to_vec())), art)
+}
+
+fn run_probe(dir: &TempDir, input: PathBuf, s: &Settings) -> Result<Summary, JobError> {
+    let output = dir.path("Processed_probe.pdf");
+    let _ = std::fs::remove_file(&output);
+    run(JobInput { input, output, settings: s }, &AtomicBool::new(false), &Log::none(), &|_| {})
+}
+
+/// The same form twice on one page: once inside the trim box, once in the bleed.
+#[test]
+fn e2e_form_twice_on_one_page_in_and_out_of_trim() {
+    let dir = TempDir::new("probe-twice");
+    let input = write_pages(&dir, "a.pdf", |doc, pages, font| {
+        let (form, _) = art_form(doc, true);
+        let c = format!("q 1 0 0 1 60 60 cm /Fm Do Q q 1 0 0 1 -38 120 cm /Fm Do Q {E2E_BALLOON}");
+        vec![add_page(doc, pages, &c, dictionary! { "Fm" => form }, font)]
+    });
+    let sum = run_probe(&dir, input, &e2e_settings(1200.0, 1200.0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (1, 1, 1), "{sum:?}");
+}
+
+/// Nested forms: outer → inner → image; the outer one inside the trim on page 1, in the bleed on page 2.
+#[test]
+fn e2e_nested_forms_removed_on_one_page() {
+    let dir = TempDir::new("probe-nested");
+    let input = write_pages(&dir, "a.pdf", |doc, pages, font| {
+        let (inner, _) = art_form(doc, true);
+        let outer = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 48.into(), 48.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "In" => inner } },
+            },
+            b"q /In Do Q".to_vec(),
+        ));
+        let p1 = add_page(doc, pages, &format!("q 1 0 0 1 60 60 cm /Out Do Q {E2E_BALLOON}"), dictionary! { "Out" => outer }, font);
+        let p2 = add_page(doc, pages, &format!("q 1 0 0 1 -38 120 cm /Out Do Q {E2E_BALLOON}"), dictionary! { "Out" => outer }, font);
+        vec![p1, p2]
+    });
+    let sum = run_probe(&dir, input, &e2e_settings(1200.0, 1200.0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (1, 1, 2), "{sum:?}");
+}
+
+/// A form without /Resources of its own (uses the page's), shared in / out of trim.
+#[test]
+fn e2e_form_without_resources_removed_on_one_page() {
+    let dir = TempDir::new("probe-nores");
+    let input = write_pages(&dir, "a.pdf", |doc, pages, font| {
+        let (form, art) = art_form(doc, false);
+        let p1 = add_page(doc, pages, &format!("q 1 0 0 1 60 60 cm /Fm Do Q {E2E_BALLOON}"), dictionary! { "Fm" => form, "Art" => art }, font);
+        let p2 = add_page(doc, pages, &format!("q 1 0 0 1 -38 120 cm /Fm Do Q {E2E_BALLOON}"), dictionary! { "Fm" => form, "Art" => art }, font);
+        vec![p1, p2]
+    });
+    let sum = run_probe(&dir, input, &e2e_settings(1200.0, 1200.0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((sum.removed, sum.verified_pages), (1, 2), "{sum:?}");
+}
+
+/// Strong black settings on the manga sample (bleed strip removed, solid blacks): the lost-ink
+/// rule must not fire on what the settings do on purpose. Known limits of check 2B, older than
+/// this rule and left to the threshold work: coverage 10 % ("shifted") and coverage 50 % with
+/// K 10 % ("gone": 5 % of the ink is left) are refused.
+#[test]
+fn e2e_strong_black_settings_pass() {
+    for (label, s) in [
+        ("K 10 %", Settings { rewrite_black: true, mask_black_level: 0.1, ..e2e_settings(1200.0, 1200.0) }),
+        ("K 10 % DeviceGray", Settings { rewrite_black: true, mask_black_level: 0.1, device_gray: true, ..e2e_settings(1200.0, 1200.0) }),
+        ("holes 50 %", Settings { lighten_solid_blacks: true, black_coverage: 0.5, ..e2e_settings(1200.0, 1200.0) }),
+        ("holes 25 %", Settings { lighten_solid_blacks: true, black_coverage: 0.25, ..e2e_settings(1200.0, 1200.0) }),
+        ("holes 50 % + K 50 % at 600 dpi", Settings { lighten_solid_blacks: true, black_coverage: 0.5, rewrite_black: true, mask_black_level: 0.5, ..e2e_settings(600.0, 600.0) }),
+    ] {
+        let dir = TempDir::new("probe-black");
+        let input = dir.path("tavole.pdf");
+        write_manga_sample(&input, false);
+        match run_probe(&dir, input, &s) {
+            Ok(sum) => assert_eq!(sum.verified_pages, 2, "{label}: {sum:?}"),
+            Err(e) => panic!("{label}: {e}"),
+        }
+    }
+}
+
+/// Regression (real books: HOMUNCULUS 8 p. 223, HunterXHunter 10 p. 1): a white stencil
+/// knocking out a K 100 block, with the black stencil drawn over it. The blue-noise holes and
+/// the K value belong to the black stencil only: holes in the white one would let the block
+/// show through (ink on paper that is white in the original).
+#[test]
+fn e2e_white_stencil_over_solid_black_gets_no_holes() {
+    let dir = TempDir::new("white-stencil");
+    let input = write_pages(&dir, "bianco.pdf", |doc, pages, font| {
+        let side = 600usize; // 72 pt = 600 dpi
+        let white = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64, "Height" => side as i64, "ImageMask" => true },
+            pack(side, 0, |x, y| (x / 40 + y / 40) % 3 == 0),
+        ));
+        let black = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64, "Height" => side as i64, "ImageMask" => true },
+            pack(side, 0, |x, y| manga_black(x, y, side)),
+        ));
+        let content = format!(
+            "0 0 0 1 k 50 50 120 120 re f \
+             q 0 0 0 0 k 72 0 0 72 74 74 cm /Wh Do Q \
+             q 0 0 0 1 k 72 0 0 72 74 74 cm /Bk Do Q {E2E_BALLOON}"
+        );
+        vec![add_page(doc, pages, &content, dictionary! { "Wh" => white, "Bk" => black }, font)]
+    });
+    // also a false alarm of check 1B before: the black stencil over the black block lightens
+    // it on purpose (holes, K value), which "dark artwork away from bitmaps" took for a change
+    for (label, s, lightened) in [
+        ("plain", e2e_settings(1200.0, 1200.0), 0),
+        ("holes", Settings { lighten_solid_blacks: true, ..e2e_settings(1200.0, 1200.0) }, 1),
+        ("K 85", Settings { rewrite_black: true, mask_black_level: 0.85, ..e2e_settings(1200.0, 1200.0) }, 0),
+        ("holes K 85 DeviceGray", Settings { lighten_solid_blacks: true, rewrite_black: true, mask_black_level: 0.85, device_gray: true, ..e2e_settings(1200.0, 1200.0) }, 1),
+    ] {
+        let sum = run_probe(&dir, input.clone(), &s).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!((sum.resampled, sum.lightened, sum.verified_pages), (2, lightened, 1), "{label}: only the black stencil gets holes: {sum:?}");
+    }
+}
+
+// ───────────────────────────── bitmaps with transparent white (Giant Killing 60) ─────────────────────────────
+
+/// A 1-bit image over a CMYK palette (index 0 = K 100, index 1 = white) whose stencil /Mask has
+/// the image's own pixels: black opaque, white transparent. `mask_shift` moves the mask's
+/// shapes, so it no longer follows the ink.
+fn write_transparent_white(dir: &TempDir, mask_shift: usize) -> PathBuf {
+    write_pages(dir, "gk.pdf", |doc, pages, font| {
+        let side = 600usize; // 72 pt = 600 dpi
+        let bits = pack(side, 0, |x, y| manga_black(x, y, side)); // black = bit 0 = index 0
+        let mask_bits = pack(side, 0, |x, y| manga_black((x + mask_shift) % side, y, side)); // painted = bit 0 (Decode [0 1])
+        let mask = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64, "Height" => side as i64, "ImageMask" => true },
+            mask_bits,
+        ));
+        let im = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => side as i64, "Height" => side as i64, "BitsPerComponent" => 1,
+                "ColorSpace" => vec![
+                    Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceCMYK".to_vec()), 1.into(),
+                    Object::String(vec![0, 0, 0, 255, 0, 0, 0, 0], lopdf::StringFormat::Hexadecimal),
+                ],
+                "Mask" => mask,
+            },
+            bits,
+        ));
+        // a grey tint under the image: the white of the bitmap must let it show
+        let content = format!("0 0 0 0.3 k 40 40 120 120 re f q 72 0 0 72 60 60 cm /Gk Do Q {E2E_BALLOON}");
+        vec![add_page(doc, pages, &content, dictionary! { "Gk" => im }, font)]
+    })
+}
+
+/// The saved image of page 1 and its /Mask stream.
+fn image_and_mask(path: &Path) -> (Stream, Stream) {
+    let out = Document::load(path).expect("output loads");
+    let page = *out.get_pages().get(&1).unwrap();
+    let xo = out.get_dictionary(page).unwrap().get(b"Resources").unwrap().as_dict().unwrap().get(b"XObject").unwrap().as_dict().unwrap().clone();
+    let im = xo.iter().map(|(_, v)| out.dereference(v).unwrap().1.as_stream().unwrap().clone()).find(|s| s.dict.has(b"Mask")).expect("an image with /Mask");
+    let mask = out.dereference(im.dict.get(b"Mask").unwrap()).unwrap().1.as_stream().unwrap().clone();
+    (im, mask)
+}
+
+fn decoded_bits(s: &Stream, w: usize, h: usize) -> Vec<u8> {
+    let filter = s.dict.get(b"Filter").ok().and_then(|f| f.as_name().ok()).unwrap_or(b"");
+    if filter == b"CCITTFaxDecode" {
+        let mut out = Vec::new();
+        let bpr = w.div_ceil(8);
+        fax::decoder::decode_g4(s.content.iter().copied(), w as u32, Some(h as u32), |tr| {
+            let mut row = vec![0xFFu8; bpr];
+            for (x, c) in fax::decoder::pels(tr, w as u32).enumerate() {
+                if c == fax::Color::Black {
+                    row[x / 8] &= !(0x80 >> (x % 8));
+                }
+            }
+            out.extend(row);
+        });
+        out
+    } else {
+        s.decompressed_content().expect("flate")
+    }
+}
+
+#[test]
+fn e2e_bitmap_with_transparent_white_is_resampled_with_its_mask() {
+    for (label, s) in [
+        ("plain", e2e_settings(1200.0, 1200.0)),
+        ("holes K DeviceGray", Settings { lighten_solid_blacks: true, rewrite_black: true, mask_black_level: 0.85, device_gray: true, ..e2e_settings(1200.0, 1200.0) }),
+    ] {
+        let dir = TempDir::new("transparent-white");
+        let input = write_transparent_white(&dir, 0);
+        let output = dir.path("Processed_probe.pdf");
+        let sum = run_probe(&dir, input, &s).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!((sum.resampled, sum.verified_pages, sum.untouched_pages.len()), (1, 1, 0), "{label}: {sum:?}");
+        let (im, mask) = image_and_mask(&output);
+        let dim = |s: &Stream, k: &[u8]| s.dict.get(k).unwrap().as_i64().unwrap() as usize;
+        let (w, h) = (dim(&im, b"Width"), dim(&im, b"Height"));
+        assert_eq!((w, h), (1200, 1200), "{label}");
+        assert_eq!((dim(&mask, b"Width"), dim(&mask, b"Height")), (w, h), "{label}: the mask follows the new size");
+        // same pixels: the image's ink is the mask's opaque part (both bit 0 here)
+        let (a, b) = (decoded_bits(&im, w, h), decoded_bits(&mask, w, h));
+        assert_eq!(a.len(), b.len(), "{label}");
+        assert!(a == b, "{label}: mask and image pixels differ");
+    }
+}
+
+#[test]
+fn e2e_bitmap_with_another_mask_stays_untouched() {
+    let dir = TempDir::new("other-mask");
+    let input = write_transparent_white(&dir, 7);
+    let sum = run_probe(&dir, input, &e2e_settings(1200.0, 1200.0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((sum.resampled, sum.untouched_pages.clone()), (0, vec![1]), "{sum:?}");
+}
+
+/// A 40-page book (several verification blocks), every page with its own 1-bit image to resample
+/// and page 37 with a bleed strip removed: the block-wise check passes, and a fault injected on
+/// page 35 (fifth block) is found there.
+#[test]
+fn e2e_block_wise_verification_across_blocks() {
+    let dir = std::env::temp_dir().join(format!("jbj-conform-blocks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("book40.pdf");
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    let (w, h) = (300usize, 300usize);
+    let row = w.div_ceil(8);
+    let mut kids = Vec::new();
+    for p in 0..40usize {
+        // a different pattern on every page: an image is never shared
+        let mut px = vec![0u8; row * h];
+        for y in 0..h {
+            for x in 0..w {
+                if ((x / (4 + p % 5)) + (y / 6)) % 3 == 0 {
+                    px[y * row + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        let im = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Decode" => vec![1.into(), 0.into()] },
+            px,
+        ));
+        let mut xo = dictionary! { "Im0" => im };
+        let mut content = b"q 72 0 0 72 60 60 cm /Im0 Do Q".to_vec();
+        if p == 36 {
+            // a black strip in the bleed, outside the trim box: removed
+            let strip = doc.add_object(Stream::new(
+                dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray" },
+                vec![0u8; 8],
+            ));
+            xo.set("Strip", strip);
+            content.extend_from_slice(b" q 4 0 0 100 1 50 cm /Strip Do Q");
+        }
+        let c = doc.add_object(Stream::new(Dictionary::new(), content));
+        kids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => c,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "TrimBox" => vec![10.into(), 10.into(), 190.into(), 190.into()],
+            "Resources" => dictionary! { "XObject" => xo },
+        })));
+    }
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 40 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+    doc.save(&input).unwrap();
+
+    let s = e2e_settings(1200.0, 1200.0);
+    let out = dir.join("Processed_book40.pdf");
+    let sum = run(JobInput { input: input.clone(), output: out.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    assert_eq!((sum.resampled, sum.removed, sum.verified_pages), (40, 1, 40), "{sum:?}");
+
+    let out_f = dir.join("Processed_book40_fault.pdf");
+    let r = jbj_lib::job::run_with_fault(
+        JobInput { input, output: out_f.clone(), settings: &s },
+        jbj_lib::job::FaultAt { page: 35, fault: jbj_lib::job::Fault::InvertPixels },
+        &AtomicBool::new(false),
+        &Log::none(),
+        &|_| {},
+    );
+    assert!(matches!(&r, Err(JobError::Failed(code, d)) if code.starts_with("conformance") && d.starts_with("35:")), "{r:?}");
+    assert!(!out_f.exists());
 }

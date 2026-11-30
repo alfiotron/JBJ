@@ -9,7 +9,7 @@
 //!      documents, the two renders must be identical byte for byte.
 //!    - 1B: on the full renders, a bitmap must never darken white paper (a resampled image
 //!      over a white balloon or leaking out of its clip) nor change dark vector artwork
-//!      (text covered or moved). Suspect white-paper pixels are rendered again at 1200 dpi
+//!      (text covered or moved); solid ink must not turn into paper (checked after 2B). Suspect white-paper pixels are rendered again at 1200 dpi
 //!      without image interpolation: only real ink on paper fails, not a greyed edge pixel.
 //! 2. **Image** — every resampled image keeps its place and stays readable in its page:
 //!    - 2A: page-space centre and size of the new placement match the original one;
@@ -17,6 +17,12 @@
 //!      correlate (no inversion, mirror, rotation, garbage, shift by whole cells), keep the
 //!      ink the black settings allow overall and per zone, not lose or gain ink entirely on
 //!      a patch (covered, cut), and keep the colour of coloured masks.
+//!
+//! 3. **Removals** — pages with images removed as outside the trim box: inside the trim box the
+//!    original renders the same with and without them (nothing printed goes with a strip).
+//!
+//! Every page JBJ changed is verified, also those changed only in colour (K value, DeviceGray)
+//! and removals inside shared forms (the expected original copies the form for that use).
 //!
 //! Any failure blocks the save (fail-fast, like a failed image).
 
@@ -53,10 +59,12 @@ const GRID_MAX: usize = 512;
 /// Standard deviation of the ink grid under which an image is "flat" (no correlation).
 const FLAT_STD: f64 = 0.03;
 /// Least correlation of the reduced ink, normal settings / strong changes (holes, black lift,
-/// big reductions). Calibration (2 real books, 9 setting combinations, 3006 images): lowest
-/// legitimate value 0.995; broken resamples in the tests 0.27–0.51.
-const NCC_MIN: f64 = 0.85;
-const NCC_MIN_STRONG: f64 = 0.75;
+/// big reductions). Calibration: 2 real books × 9 setting combinations (3006 images), then the
+/// labelled corpus of 10 books (`tests/real_corpus.rs`): lowest legitimate value 0.995 with
+/// normal settings (K 85 % + DeviceGray included), 0.926 with blue-noise holes at 50 %;
+/// broken resamples 0.27–0.82.
+const NCC_MIN: f64 = 0.95;
+const NCC_MIN_STRONG: f64 = 0.85;
 /// Whole-cell offsets tried, and the gain over "in place" that means the draw moved.
 const SHIFT_CELLS: i32 = 3;
 const SHIFT_GAIN: f64 = 0.02;
@@ -73,6 +81,21 @@ const CELL_INKED: f32 = 0.30;
 const CELL_EMPTY: f32 = 0.03;
 const CELLS_CHANGED_MIN: usize = 16;
 const CELLS_CHANGED_FRACTION: f64 = 0.005;
+/// Local patches: radius (cells) of the mean taken of the signed distance from the band.
+/// 1 (a 3×3 mean): a fine screen aliasing in the 144 dpi render leaves 2.9 mm² without it
+/// (HunterXHunter 10 p. 59), 0.7 mm² with it; radius 2 also hid every 4-px content shift of
+/// the corpus (5 of 13 caught with radius 1).
+const PATCH_SMOOTH: usize = 1;
+/// Local patches: a blurred cell this far outside the band the settings allow…
+const PATCH_CELL_TOL: f32 = 0.05;
+/// …in a connected patch larger than this on paper (mm², about a 1.4 mm square) fails.
+/// (Absolute ink of the page.)
+/// Calibration on 10 real books (60 legitimate runs: printers, algorithms, holes, K,
+/// DeviceGray): largest patch 0.0 mm²; injected faults 6–1085 mm² (a 1 cm² patch of artwork
+/// gone on a mid-tone screen, a black stencil blanked under a spot-colour copy of itself).
+/// Whole books (10, 2034 images at 1200 dpi): largest legitimate patch 0.7 mm². The check also
+/// found Copydot's white right-edge tail (31 mm², 1322_350851 p. 26), fixed in the resampler.
+const PATCH_MAX_MM2: f64 = 2.0;
 /// Colour cells: chroma of the original (0…1), background chroma under which it counts as
 /// neutral, least ink of the bitmap there, largest hue shift, least cells to judge.
 const COLOUR_MIN_CHROMA: f32 = 0.15;
@@ -92,6 +115,19 @@ const ZOOM_MAX_BASE_PX: usize = 60_000;
 const PAPER_MARGIN_DEVICE_PX: usize = 2;
 /// Ink on white paper that fails: 16 device pixels (a 4×4 dot, or a hairline 0.34 mm long at 1200 dpi).
 const LEAK_MIN_DEVICE_PX: usize = 16;
+/// Check 1B, ink that vanishes: a 5×5 neighbourhood of the expected page this dark (luma)…
+const INK_CORE_MAX: u8 = 100;
+/// …turning this light in the output is looked at closer.
+const INK_LOST_MIN: u8 = 245;
+/// Blue-noise holes open white device pixels in solid blacks on purpose: a lost patch must
+/// exceed the holes the coverage allows by this fraction of the solid area.
+const HOLES_MARGIN: f64 = 0.25;
+/// Removal check: the trim box shrunk by this (pt, the scan's tolerance on the trim edge)…
+const TRIM_MARGIN_PT: f64 = 1.5;
+/// …must render the same with and without the removed draws: a pixel differs by more than
+/// this (luma), and this many of them fail.
+const REMOVED_DIFF: u8 = 48;
+const REMOVED_MIN_PX: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConformanceFailureKind {
@@ -99,6 +135,8 @@ pub enum ConformanceFailureKind {
     Overlay,
     /// A resampled image moved, changed size, polarity or look.
     Image,
+    /// An image removed as outside the trim box had ink inside it.
+    Removal,
 }
 
 /// 8-bit grayscale buffer (for the debug TIFFs).
@@ -138,11 +176,28 @@ pub struct ReplacedImageCheck {
 /// A draw removed on purpose (outside the trim box), in the original document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemovedDraw {
+    /// 1-based page number and page object.
+    pub page: u32,
     pub page_id: ObjectId,
     /// Form XObject drawing it (`None` = the page content).
     pub owner_id: Option<ObjectId>,
     pub name_in_owner: String,
     pub occurrence: u32,
+    /// The forms from the page down to the owner (empty: drawn by the page, or `owner_id` is
+    /// edited for every invocation).
+    pub path: Vec<FormStep>,
+}
+
+/// One form invocation on the way from a page to a removed draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormStep {
+    /// Name and occurrence of the `Do` in the parent stream.
+    pub name_in_parent: String,
+    pub occurrence: u32,
+    pub form_id: ObjectId,
+    /// The job split this form into variants: the removal holds for this invocation only, so
+    /// the expected original edits a copy drawn by this invocation alone.
+    pub cloned: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -260,26 +315,124 @@ fn strip_unverified_pages(doc: &mut Document, keep_pages: &HashSet<u32>) {
     doc.prune_objects();
 }
 
-/// The original with the intentional removals (bleed strips) already applied.
-fn expected_original(mut doc: Document, removed: &[RemovedDraw]) -> Result<Document, String> {
-    let mut by_owner: Vec<(OwnerRef, ObjectId, Vec<Edit>)> = Vec::new();
-    let mut seen: HashSet<(OwnerRef, String, u32)> = HashSet::new();
-    for r in removed {
-        let owner = match r.owner_id {
-            Some(f) => OwnerRef::Form(f),
-            None => OwnerRef::Page(r.page_id),
-        };
-        if !seen.insert((owner, r.name_in_owner.clone(), r.occurrence)) {
+/// A copy of `doc` holding only what the pages in `keep` need: the page tree with every page
+/// (the others as empty stubs, so page numbers stay), the objects the kept pages reach, the
+/// catalog's optional-content settings. Object numbers are those of `doc`. Only the kept
+/// pages' objects are copied: building one block costs what the block holds, not the book.
+fn page_subset(doc: &Document, keep: &HashSet<u32>) -> Document {
+    let pages = doc.get_pages();
+    let stubs: HashSet<ObjectId> = pages.iter().filter(|(n, _)| !keep.contains(n)).map(|(_, id)| *id).collect();
+    let mut out = Document::with_version(doc.version.clone());
+    out.max_id = doc.max_id;
+    let root = doc.trailer.get(b"Root").ok().and_then(|o| o.as_reference().ok());
+    out.trailer.set("Size", i64::from(doc.max_id) + 1);
+    let mut stack: Vec<ObjectId> = Vec::new();
+    if let Some(root) = root {
+        out.trailer.set("Root", root);
+        if let Ok(cat) = doc.get_dictionary(root) {
+            let mut c = lopdf::Dictionary::new();
+            c.set("Type", "Catalog");
+            for key in [&b"Pages"[..], b"OCProperties"] {
+                if let Ok(v) = cat.get(key) {
+                    c.set(key, v.clone());
+                    collect_refs(v, &mut stack);
+                }
+            }
+            out.objects.insert(root, Object::Dictionary(c));
+        }
+    }
+    let mut seen: HashSet<ObjectId> = root.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
             continue;
         }
-        let edit = Edit { name: r.name_in_owner.clone(), occurrence: r.occurrence, kind: EditKind::Remove };
-        match by_owner.iter_mut().find(|(o, _, _)| *o == owner) {
-            Some((_, _, edits)) => edits.push(edit),
-            None => by_owner.push((owner, r.page_id, vec![edit])),
+        let Ok(obj) = doc.get_object(id) else { continue };
+        if stubs.contains(&id) {
+            // a page not in the block: kept in the tree, without what it draws
+            let mut d = obj.as_dict().cloned().unwrap_or_default();
+            for key in [&b"Contents"[..], b"Annots", b"Thumb", b"PieceInfo", b"B", b"StructParents"] {
+                d.remove(key);
+            }
+            d.set("Resources", Object::Dictionary(lopdf::Dictionary::new()));
+            if let Ok(parent) = d.get(b"Parent") {
+                collect_refs(parent, &mut stack);
+            }
+            out.objects.insert(id, Object::Dictionary(d));
+            continue;
+        }
+        collect_refs(obj, &mut stack);
+        out.objects.insert(id, obj.clone());
+    }
+    out
+}
+
+/// Pushes every indirect reference found in `o` (stream dictionaries included).
+fn collect_refs(o: &Object, stack: &mut Vec<ObjectId>) {
+    match o {
+        Object::Reference(id) => stack.push(*id),
+        Object::Array(a) => a.iter().for_each(|x| collect_refs(x, stack)),
+        Object::Dictionary(d) => d.iter().for_each(|(_, v)| collect_refs(v, stack)),
+        Object::Stream(st) => st.dict.iter().for_each(|(_, v)| collect_refs(v, stack)),
+        _ => {}
+    }
+}
+
+/// Pages verified together: their documents are built, rendered and freed before the next block.
+const VERIFY_BLOCK_PAGES: usize = 8;
+
+/// Edits of one owner of the expected original: fallback page, edits, new XObject names.
+type OwnerEdits = (ObjectId, Vec<Edit>, Vec<(String, ObjectId)>);
+
+fn owner_edits<'a>(order: &mut Vec<OwnerRef>, changes: &'a mut HashMap<OwnerRef, OwnerEdits>, owner: OwnerRef, page_id: ObjectId) -> &'a mut OwnerEdits {
+    if !changes.contains_key(&owner) {
+        order.push(owner);
+    }
+    changes.entry(owner).or_insert_with(|| (page_id, Vec::new(), Vec::new()))
+}
+
+/// The original with the intentional removals (bleed strips) already applied. A removal inside
+/// a form the job split into variants applies to one invocation only: the forms on its path
+/// that were split are copied for that invocation (the parent draws the copy), the others are
+/// edited in place as the job did.
+fn expected_original(mut doc: Document, removed: &[RemovedDraw]) -> Result<Document, String> {
+    // owner → (page whose resources a form without its own falls back to, edits, new names)
+    let mut order: Vec<OwnerRef> = Vec::new();
+    let mut changes: HashMap<OwnerRef, OwnerEdits> = HashMap::new();
+    let mut seen: HashSet<(OwnerRef, String, u32)> = HashSet::new();
+    let mut copies: HashMap<(OwnerRef, String, u32), ObjectId> = HashMap::new();
+    for r in removed {
+        let mut owner = match (r.path.is_empty(), r.owner_id) {
+            (true, Some(f)) => OwnerRef::Form(f),
+            _ => OwnerRef::Page(r.page_id),
+        };
+        for step in &r.path {
+            if !step.cloned {
+                owner = OwnerRef::Form(step.form_id);
+                continue;
+            }
+            let key = (owner, step.name_in_parent.clone(), step.occurrence);
+            let copy = match copies.get(&key) {
+                Some(&c) => c,
+                None => {
+                    let st = doc.get_object(step.form_id).and_then(|o| o.as_stream()).map_err(|e| format!("expected original: form {:?}: {e}", step.form_id))?.clone();
+                    let c = doc.add_object(st);
+                    let new_name = format!("JBJExpected{}", copies.len() + 1);
+                    let ch = owner_edits(&mut order, &mut changes, owner, r.page_id);
+                    ch.1.push(Edit { name: step.name_in_parent.clone(), occurrence: step.occurrence, kind: EditKind::SwapName { new_name: new_name.clone() } });
+                    ch.2.push((new_name, c));
+                    copies.insert(key, c);
+                    c
+                }
+            };
+            owner = OwnerRef::Form(copy);
+        }
+        if seen.insert((owner, r.name_in_owner.clone(), r.occurrence)) {
+            owner_edits(&mut order, &mut changes, owner, r.page_id).1.push(Edit { name: r.name_in_owner.clone(), occurrence: r.occurrence, kind: EditKind::Remove });
         }
     }
     let mut cache = write::DrawCache::default();
-    for (owner, page_id, edits) in by_owner {
+    for owner in order {
+        let Some((page_id, edits, refs)) = changes.remove(&owner) else { continue };
         let fallback_resources = match owner {
             OwnerRef::Form(_) => doc
                 .get_page_resources(page_id)
@@ -290,7 +443,7 @@ fn expected_original(mut doc: Document, removed: &[RemovedDraw]) -> Result<Docum
         let ch = OwnerChanges {
             owner,
             new_xobjects: vec![],
-            new_xobject_refs: vec![],
+            new_xobject_refs: refs,
             new_pattern_refs: vec![],
             edits,
             fallback_resources,
@@ -520,10 +673,30 @@ fn check_non_bitmap(cx: &PageCtx<'_>, a: &Raster, b: &Raster) -> Result<(), Conf
     ))
 }
 
+/// What a close look at a region found, in device pixels.
+#[derive(Clone, Copy, Debug, Default)]
+struct ZoomCounts {
+    /// Dark in the output where the expected page is white paper.
+    ink_on_paper: usize,
+    /// White in the output inside the solid ink of the expected page, and that solid ink.
+    paper_on_ink: usize,
+    ink_core: usize,
+}
+
 /// Check 1B on the full renders. `a` = original without bitmaps, `e` = expected original,
 /// `o` = processed (lumas). `zoom` re-renders a region at device resolution and returns how
 /// many device pixels of ink land on paper that is white in the expected original.
-fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: usize, zoom: &dyn Fn(Region) -> Result<usize, ConformanceError>) -> Result<(), ConformanceError> {
+#[allow(clippy::too_many_arguments)]
+fn check_overlay(
+    cx: &PageCtx<'_>,
+    a: &[u8],
+    e: &[u8],
+    o: &[u8],
+    w: usize,
+    h: usize,
+    boxes: &[Region],
+    zoom: &dyn Fn(Region) -> Result<ZoomCounts, ConformanceError>,
+) -> Result<(), ConformanceError> {
     // 1) white paper (5×5 neighbourhood) must not get dark. At 144 dpi with interpolated images
     //    an edge pixel can grey a little without any ink on paper (page 116 of a real book: a
     //    DeviceGray image edge, 253 → 239): every suspect area is rendered again at device
@@ -552,7 +725,7 @@ fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: us
         } else {
             for r in suspects.values() {
                 let padded = Region { x0: r.x0.saturating_sub(ZOOM_PAD), y0: r.y0.saturating_sub(ZOOM_PAD), x1: (r.x1 + ZOOM_PAD).min(w), y1: (r.y1 + ZOOM_PAD).min(h) };
-                let n = zoom(padded)?;
+                let n = zoom(padded)?.ink_on_paper;
                 if n >= LEAK_MIN_DEVICE_PX {
                     leak = Some((n, r.x0, r.y0));
                     break;
@@ -568,8 +741,17 @@ fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: us
         }
     }
 
-    // 2) dark non-bitmap artwork (text, borders) away from any bitmap must stay as it was
-    let bitmap_influence: Vec<u8> = a.iter().zip(e).map(|(x, y)| if x.abs_diff(*y) > 4 { 255 } else { 0 }).collect();
+    // 2) dark non-bitmap artwork (text, borders) away from any bitmap must stay as it was.
+    //    "Near a bitmap": where a bitmap changes the page, and anywhere inside the box of a
+    //    replaced one, even where it looks the same as what it covers (a black stencil over a
+    //    black block: its blue-noise holes or its K value legitimately lighten that area,
+    //    which check 2B judges)
+    let mut bitmap_influence: Vec<u8> = a.iter().zip(e).map(|(x, y)| if x.abs_diff(*y) > 4 { 255 } else { 0 }).collect();
+    for r in boxes {
+        for y in r.y0.min(h)..r.y1.min(h) {
+            bitmap_influence[y * w + r.x0.min(w)..y * w + r.x1.min(w)].fill(255);
+        }
+    }
     let near_bitmap = box_filter(&bitmap_influence, w, h, 2, true);
     let a_max3 = box_filter(a, w, h, 1, true);
     let is_art = |i: usize| a[i] < 200 && near_bitmap[i] == 0;
@@ -603,11 +785,108 @@ fn check_overlay(cx: &PageCtx<'_>, a: &[u8], e: &[u8], o: &[u8], w: usize, h: us
     Ok(())
 }
 
+/// Check 1B, the reverse of the darkening: solid ink of the expected page must not turn into
+/// white paper (a bitmap gone, cut or covered by a white box, a removal nobody declared). Run
+/// after 2B, which names image faults more precisely; checked closer like the darkening, the
+/// blue-noise holes being white on purpose up to what the coverage allows.
+fn check_ink_lost(cx: &PageCtx<'_>, e: &[u8], o: &[u8], w: usize, h: usize, zoom: &dyn Fn(Region) -> Result<ZoomCounts, ConformanceError>) -> Result<(), ConformanceError> {
+    let e_max = box_filter(e, w, h, 2, true);
+    let mut lost_tiles: BTreeMap<(usize, usize), Region> = BTreeMap::new();
+    let mut lost = 0usize;
+    for i in 0..e.len() {
+        if e_max[i] <= INK_CORE_MAX && o[i] >= INK_LOST_MIN {
+            lost += 1;
+            let (x, y) = (i % w, i / w);
+            let r = lost_tiles.entry((x / ZOOM_TILE, y / ZOOM_TILE)).or_insert(Region { x0: x, y0: y, x1: x + 1, y1: y + 1 });
+            r.x0 = r.x0.min(x);
+            r.y0 = r.y0.min(y);
+            r.x1 = r.x1.max(x + 1);
+            r.y1 = r.y1.max(y + 1);
+        }
+    }
+    if !lost_tiles.is_empty() {
+        let holes = if cx.settings.lighten_solid_blacks { 1.0 - cx.settings.black_coverage.clamp(0.0, 1.0) } else { 0.0 };
+        let allowed = if holes > 0.0 { holes + HOLES_MARGIN } else { 0.0 };
+        let area: usize = lost_tiles.values().map(|r| (r.w() + 2 * ZOOM_PAD) * (r.h() + 2 * ZOOM_PAD)).sum();
+        let mut gone: Option<(usize, usize, usize)> = None;
+        if area > ZOOM_MAX_BASE_PX && allowed == 0.0 {
+            let r = lost_tiles.values().next().copied().unwrap_or(Region { x0: 0, y0: 0, x1: 1, y1: 1 });
+            gone = Some((lost, r.x0, r.y0));
+        } else if allowed < 1.0 {
+            for r in lost_tiles.values() {
+                let padded = Region { x0: r.x0.saturating_sub(ZOOM_PAD), y0: r.y0.saturating_sub(ZOOM_PAD), x1: (r.x1 + ZOOM_PAD).min(w), y1: (r.y1 + ZOOM_PAD).min(h) };
+                let z = zoom(padded)?;
+                if z.paper_on_ink >= LEAK_MIN_DEVICE_PX && z.paper_on_ink as f64 > allowed * z.ink_core as f64 {
+                    gone = Some((z.paper_on_ink, r.x0, r.y0));
+                    break;
+                }
+            }
+        }
+        if let Some((n, x, y)) = gone {
+            return Err(cx.fail(
+                ConformanceFailureKind::Overlay,
+                format!("solid ink turned into white paper (a bitmap gone, cut or covered): {n} px, near px ({x}, {y})"),
+                || debug_triple(e, o, w, h),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Device pixels dark in `o` where `e` is white paper, the paper shrunk by
 /// [`PAPER_MARGIN_DEVICE_PX`] (resampled edges may move by a device pixel or two).
 fn ink_on_paper(e: &[u8], o: &[u8], w: usize, h: usize) -> usize {
     let paper = box_filter(e, w, h, PAPER_MARGIN_DEVICE_PX, false);
     paper.iter().zip(o).filter(|&(&p, &v)| p >= 250 && v < 128).count()
+}
+
+/// Device pixels white in `o` inside the solid ink of `e` (ink shrunk by
+/// [`PAPER_MARGIN_DEVICE_PX`]), and how many pixels that solid ink has.
+fn paper_on_ink(e: &[u8], o: &[u8], w: usize, h: usize) -> (usize, usize) {
+    let ink = box_filter(e, w, h, PAPER_MARGIN_DEVICE_PX, true);
+    let (mut lost, mut core) = (0usize, 0usize);
+    for (&i, &v) in ink.iter().zip(o) {
+        if i < 128 {
+            core += 1;
+            if v >= 250 {
+                lost += 1;
+            }
+        }
+    }
+    (lost, core)
+}
+
+/// Removal check: inside the trim box (shrunk by [`TRIM_MARGIN_PT`]), the original and the
+/// expected original (removals applied) must render the same: what is removed as "outside the
+/// trim box" may not take printed ink with it.
+fn check_removals(cx: &PageCtx<'_>, t: &[u8], e: &[u8], w: usize, h: usize, to_px: &[f64; 6], trim: &Rect) -> Result<(), ConformanceError> {
+    let inner = Rect::from_corners(trim.min_x + TRIM_MARGIN_PT, trim.min_y + TRIM_MARGIN_PT, trim.max_x - TRIM_MARGIN_PT, trim.max_y - TRIM_MARGIN_PT);
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return Ok(());
+    }
+    let (fx0, fy0, fx1, fy1) = rect_to_px(to_px, &inner);
+    let (x0, y0) = (fx0.ceil().clamp(0.0, w as f64) as usize, fy0.ceil().clamp(0.0, h as f64) as usize);
+    let (x1, y1) = (fx1.floor().clamp(0.0, w as f64) as usize, fy1.floor().clamp(0.0, h as f64) as usize);
+    let mut n = 0usize;
+    let mut first = None;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            if t[i].abs_diff(e[i]) > REMOVED_DIFF {
+                n += 1;
+                first.get_or_insert((x, y));
+            }
+        }
+    }
+    if n >= REMOVED_MIN_PX {
+        let (x, y) = first.unwrap_or((0, 0));
+        return Err(cx.fail(
+            ConformanceFailureKind::Removal,
+            format!("an image removed as outside the trim box had ink inside it: {n} px, first at px ({x}, {y})"),
+            || debug_triple(t, e, w, h),
+        ));
+    }
+    Ok(())
 }
 
 /// Check 2A: page-space geometry of a replaced draw.
@@ -684,6 +963,23 @@ fn grid_ncc(a: &[f32], b: &[f32]) -> Option<f64> {
         return None;
     }
     Some(sab / (saa * sbb).sqrt())
+}
+
+/// [`grid_ncc`] without the flatness guard (only a grid without any variation has none).
+fn grid_ncc_raw(a: &[f32], b: &[f32]) -> Option<f64> {
+    let n = a.len() as f64;
+    if n < 2.0 {
+        return None;
+    }
+    let (ma, mb) = (a.iter().map(|&v| f64::from(v)).sum::<f64>() / n, b.iter().map(|&v| f64::from(v)).sum::<f64>() / n);
+    let (mut sab, mut saa, mut sbb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (dx, dy) = (f64::from(x) - ma, f64::from(y) - mb);
+        sab += dx * dy;
+        saa += dx * dx;
+        sbb += dy * dy;
+    }
+    (saa > 1e-12 && sbb > 1e-12).then(|| sab / (saa * sbb).sqrt())
 }
 
 /// The best whole-cell offset (±[`SHIFT_CELLS`], not 0) of `b` against `a` and its correlation.
@@ -771,6 +1067,13 @@ pub struct ImageMetrics {
     pub cells_gained: usize,
     /// Mean absolute ink difference on the grid, in % (for the log only).
     pub diff_pct: f64,
+    /// Largest connected patch of cells (blurred grid) whose ink is outside what the settings
+    /// allow by more than [`PATCH_CELL_TOL`], in cells and in mm² on paper.
+    pub patch_cells: usize,
+    pub patch_mm2: f64,
+    /// Mean and peak smoothed distance from the band over that patch.
+    pub patch_mean: f64,
+    pub patch_peak: f64,
 }
 
 impl std::fmt::Display for ImageMetrics {
@@ -778,8 +1081,8 @@ impl std::fmt::Display for ImageMetrics {
         let ncc = self.ncc.map_or("—".to_string(), |v| format!("{v:.3}"));
         write!(
             f,
-            "page {} grid {}×{} (cell {} px): NCC {ncc}, ink {:.3} → {:.3}, worst zone {:.3}, cells lost {} gained {}, colour lost {}/{}, diff {:.1} %",
-            self.page, self.grid.0, self.grid.1, self.grid.2, self.ink_orig, self.ink_out, self.worst_zone, self.cells_lost, self.cells_gained, self.colour_lost, self.colour_cells, self.diff_pct
+            "page {} grid {}×{} (cell {} px): NCC {ncc}, ink {:.3} → {:.3}, worst zone {:.3}, cells lost {} gained {}, colour lost {}/{}, diff {:.1} %, patch {} cells ({:.1} mm², mean {:.3} peak {:.3})",
+            self.page, self.grid.0, self.grid.1, self.grid.2, self.ink_orig, self.ink_out, self.worst_zone, self.cells_lost, self.cells_gained, self.colour_lost, self.colour_cells, self.diff_pct, self.patch_cells, self.patch_mm2, self.patch_mean, self.patch_peak
         )
     }
 }
@@ -821,6 +1124,28 @@ fn ink_of(rgb: [f32; 3]) -> f32 {
     1.0 - (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
 }
 
+/// Mean over a (2r+1)² window of a grid, borders clamped (summed-area table).
+fn box_mean(g: &[f32], gw: usize, gh: usize, r: usize) -> Vec<f32> {
+    let mut sat = vec![0f64; (gw + 1) * (gh + 1)];
+    for y in 0..gh {
+        let mut row = 0f64;
+        for x in 0..gw {
+            row += f64::from(g[y * gw + x]);
+            sat[(y + 1) * (gw + 1) + x + 1] = sat[y * (gw + 1) + x + 1] + row;
+        }
+    }
+    let mut out = vec![0f32; g.len()];
+    for y in 0..gh {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(gh));
+        for x in 0..gw {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(gw));
+            let s = sat[y1 * (gw + 1) + x1] - sat[y0 * (gw + 1) + x1] - sat[y1 * (gw + 1) + x0] + sat[y0 * (gw + 1) + x0];
+            out[y * gw + x] = (s / ((y1 - y0) * (x1 - x0)) as f64) as f32;
+        }
+    }
+    out
+}
+
 /// 3×3 box blur of a grid, borders clamped.
 fn blur3(g: &[f32], gw: usize, gh: usize) -> Vec<f32> {
     let mut out = vec![0f32; g.len()];
@@ -837,6 +1162,68 @@ fn blur3(g: &[f32], gw: usize, gh: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Largest connected patch of a grid whose ink is outside the band the settings allow.
+struct Patch {
+    cells: usize,
+    mean: f64,
+    peak: f64,
+}
+
+/// Local patches on two blurred ink grids (expected, output): signed distance from the band,
+/// averaged over PATCH_SMOOTH cells around (the render's own moiré swings both ways and mostly
+/// cancels out, a piece of artwork gone pulls one way and stays), cells beyond
+/// [`PATCH_CELL_TOL`] grouped 4-connected.
+fn largest_patch(a_e: &[f32], a_o: &[f32], gw: usize, gh: usize, band: &dyn Fn(f32) -> (f32, f32)) -> Patch {
+    let signed: Vec<f32> = a_e
+        .iter()
+        .zip(a_o)
+        .map(|(&ve, &vo)| {
+            let (lo, hi) = band(ve);
+            if vo < lo {
+                vo - lo
+            } else if vo > hi {
+                vo - hi
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let smooth = box_mean(&signed, gw, gh, PATCH_SMOOTH);
+    let bad: Vec<bool> = smooth.iter().map(|v| v.abs() > PATCH_CELL_TOL).collect();
+    let mut best = Patch { cells: 0, mean: 0.0, peak: 0.0 };
+    let mut seen = vec![false; bad.len()];
+    let mut stack = Vec::new();
+    for start in 0..bad.len() {
+        if !bad[start] || seen[start] {
+            continue;
+        }
+        let (mut size, mut sum, mut peak) = (0usize, 0f64, 0f64);
+        seen[start] = true;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            size += 1;
+            let a = f64::from(smooth[i].abs());
+            sum += a;
+            peak = peak.max(a);
+            let (x, y) = (i % gw, i / gw);
+            let mut visit = |j: usize| {
+                if bad[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            };
+            if x > 0 { visit(i - 1); }
+            if x + 1 < gw { visit(i + 1); }
+            if y > 0 { visit(i - gw); }
+            if y + 1 < gh { visit(i + gw); }
+        }
+        if size > best.cells {
+            best = Patch { cells: size, mean: sum / size as f64, peak };
+        }
+    }
+    best
 }
 
 /// Check 2B on the page renders, reduced by area averaging to a coarse grid over the bitmap:
@@ -936,12 +1323,17 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
     };
 
     // ── structure ──
-    let flat_orig = grid_std(&b_e) <= FLAT_STD;
+    let (std_e, std_o) = (grid_std(&b_e), grid_std(&b_o));
+    let flat_orig = std_e <= FLAT_STD;
     if !flat_orig {
-        m.ncc = Some(grid_ncc(&b_e, &b_o).unwrap_or(0.0));
-        if grid_std(&b_o) <= FLAT_STD {
-            return Err(fail(&m, "the image is gone or uniform (blank, solid or unreadable)".into()));
+        // gone = flat, and flatter than the black settings can make it (K value, DeviceGray,
+        // holes scale the contrast down: a sparse image just above FLAT_STD may end just under
+        // it, real book: a thin strip with 0.4 % ink, K 85 % + DeviceGray + holes)
+        if std_o <= FLAT_STD && std_o < 0.5 * f64::from(r_lo.clamp(0.0, 1.0)) * std_e {
+            m.ncc = Some(0.0);
+            return Err(fail(&m, "the image is gone, covered or uniform (blank, solid or unreadable)".into()));
         }
+        m.ncc = Some(grid_ncc_raw(&b_e, &b_o).unwrap_or(0.0));
     }
     if let Some(v) = m.ncc {
         if v < 0.0 {
@@ -1011,6 +1403,26 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
         return Err(fail(&m, format!("part of the image is missing, covered or changed (worst zone {:.3})", m.worst_zone)));
     }
 
+    // ── local patches: connected cells outside the band (a piece of the artwork gone, covered
+    //    or changed, too small for the zones, on any tone) ──
+    //    On the absolute ink of the page (not the ink a bitmap adds over the page without
+    //    bitmaps): a black stencil over black adds nothing, yet its holes may show the white
+    //    stencil under it, which takes away at most what the coverage allows of what is printed.
+    {
+        let abs = |c: &[[f32; 3]]| blur3(&c.iter().map(|&v| ink_of(v)).collect::<Vec<f32>>(), gw, gh);
+        let (a_e, a_o) = (abs(&c_e), abs(&c_o));
+        let p = largest_patch(&a_e, &a_o, gw, gh, &band);
+        // a cell is `cell` base pixels of a render at `RENDER_SCALE` × 72 dpi
+        let cell_mm = cell as f64 * 25.4 / (72.0 * f64::from(RENDER_SCALE));
+        m.patch_cells = p.cells;
+        m.patch_mm2 = p.cells as f64 * cell_mm * cell_mm;
+        m.patch_mean = p.mean;
+        m.patch_peak = p.peak;
+        if PATCH_MAX_MM2 > 0.0 && m.patch_mm2 > PATCH_MAX_MM2 {
+            return Err(fail(&m, format!("a patch of {:.1} mm² of the image is missing, covered or changed", m.patch_mm2)));
+        }
+    }
+
     // ── cells where the ink vanished or appeared entirely (no resample or screen does that) ──
     for (&ve, &vo) in b_e.iter().zip(&b_o) {
         if ve > CELL_INKED && vo < CELL_EMPTY {
@@ -1032,6 +1444,9 @@ struct Docs {
     out_nb: Pdf,
     orig_exp: Pdf,
     out: Pdf,
+    /// The original as it is (only pages with removals), and their trim boxes.
+    orig_true: Option<Pdf>,
+    trims: HashMap<u32, Rect>,
 }
 
 fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageCtx<'_>, cancel: &AtomicBool) -> Result<Vec<ImageMetrics>, ConformanceError> {
@@ -1066,14 +1481,36 @@ fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageC
     for c in checks {
         check_geometry(cx, c, &e, &o, w, h)?;
     }
+    if let (Some(orig_true), Some(trim)) = (&docs.orig_true, docs.trims.get(&page)) {
+        let tr = render(orig_true)?;
+        if (tr.w, tr.h) == (w, h) {
+            check_removals(cx, &tr.luma(), &e, w, h, &t, trim)?;
+        }
+        cancelled()?;
+    }
     let factor = f64::from(ZOOM_DPI) / (72.0 * f64::from(scale));
-    let zoom = |r: Region| -> Result<usize, ConformanceError> {
+    let zoom = |r: Region| -> Result<ZoomCounts, ConformanceError> {
         cancelled()?;
         let (zw, zh, ze) = render_crop(&docs.orig_exp, page, scale, r, factor).map_err(ConformanceError::Internal)?;
         let (_, _, zo) = render_crop(&docs.out, page, scale, r, factor).map_err(ConformanceError::Internal)?;
-        Ok(ink_on_paper(&ze, &zo, zw, zh))
+        let (paper_on_ink, ink_core) = paper_on_ink(&ze, &zo, zw, zh);
+        Ok(ZoomCounts { ink_on_paper: ink_on_paper(&ze, &zo, zw, zh), paper_on_ink, ink_core })
     };
-    check_overlay(cx, &a_l, &e, &o, w, h, &zoom)?;
+    // boxes of the replaced draws (tiled pattern images paint beyond their cell: not boxed)
+    let boxes: Vec<Region> = checks
+        .iter()
+        .filter(|c| !c.tiled)
+        .map(|c| {
+            let (x0, y0, x1, y1) = rect_to_px(&t, &Rect::placed(Affine::from_array(c.orig_ctm)));
+            Region {
+                x0: x0.floor().clamp(0.0, w as f64) as usize,
+                y0: y0.floor().clamp(0.0, h as f64) as usize,
+                x1: x1.ceil().clamp(0.0, w as f64) as usize,
+                y1: y1.ceil().clamp(0.0, h as f64) as usize,
+            }
+        })
+        .collect();
+    check_overlay(cx, &a_l, &e, &o, w, h, &boxes, &zoom)?;
     cancelled()?;
 
     // ── 2B ──
@@ -1090,6 +1527,8 @@ fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageC
         cancelled()?;
         metrics.push(check_image_visual(cx, c, &pr)?);
     }
+    cancelled()?;
+    check_ink_lost(cx, &e, &o, w, h, &zoom)?;
     Ok(metrics)
 }
 
@@ -1119,14 +1558,40 @@ pub fn verify_modified_pages_owned(
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<usize, ConformanceError> {
-    verify_modified_pages_report(orig_doc, out_doc, plan, settings, capture_debug, cancel, progress).map(|(n, _)| n)
+    verify_modified_pages_report(Original::Loaded(orig_doc), out_doc, plan, settings, capture_debug, cancel, progress).map(|(n, _)| n)
 }
 
-/// Like [`verify_modified_pages`], taking ownership of `orig_doc` so it can be stripped of
-/// unverified pages and dropped before `out_doc` is serialized (lowers peak RAM on large books).
-/// Returns the pages verified and what check 2B measured on each replaced draw (page order).
+/// The original document the check compares against.
+pub enum Original {
+    /// Loaded in full (tests, or a file the index refused).
+    Loaded(Document),
+    /// The skeleton kept when the job loaded the input; each block reads its streams from disk.
+    Indexed(crate::pdf::original::OriginalIndex),
+}
+
+impl Original {
+    fn doc(&self) -> &Document {
+        match self {
+            Original::Loaded(d) => d,
+            Original::Indexed(i) => i.skeleton(),
+        }
+    }
+
+    /// The pages in `keep` with everything they draw, contents included.
+    fn subset(&self, keep: &HashSet<u32>) -> Result<Document, ConformanceError> {
+        let mut d = page_subset(self.doc(), keep);
+        if let Original::Indexed(i) = self {
+            i.fill(&mut d).map_err(ConformanceError::Internal)?;
+        }
+        Ok(d)
+    }
+}
+
+/// Like [`verify_modified_pages`], with the original either loaded or indexed (see
+/// [`Original`]). Returns the pages verified and what check 2B measured on each replaced draw
+/// (page order).
 pub fn verify_modified_pages_report(
-    mut orig_doc: Document,
+    mut orig: Original,
     out_doc: &Document,
     plan: &ConformancePlan,
     settings: &Settings,
@@ -1143,34 +1608,28 @@ pub fn verify_modified_pages_report(
     }
     let cancelled = || if cancel.load(Ordering::Relaxed) { Err(ConformanceError::Cancelled) } else { Ok(()) };
     let page_count = out_doc.get_pages().len() as u32;
-    if orig_doc.get_pages().len() as u32 != page_count {
+    if orig.doc().get_pages().len() as u32 != page_count {
         return Err(ConformanceError::Internal("page count differs between original and processed document".into()));
     }
     pages.retain(|&p| p <= page_count);
     let keep_set: HashSet<u32> = pages.iter().copied().collect();
 
-    // Serialize the four documents sequentially, dropping unverified pages and releasing `orig_doc`
-    // before cloning/trimming `out_doc` to halve peak memory on multi-hundred-page books.
-    let open = |d: Document| owned_doc_to_pdf_bytes(d).and_then(open_pdf).map_err(ConformanceError::Internal);
+    // pages with removals: their trim boxes, for check 3
+    let removal_pages: HashSet<u32> = plan.removed_draws.iter().map(|r| r.page).filter(|p| keep_set.contains(p)).collect();
+    let mut trims: HashMap<u32, Rect> = HashMap::new();
+    for (num, id) in orig.doc().get_pages() {
+        if removal_pages.contains(&num) {
+            if let Some(t) = crate::pdf::scan::trim_box(orig.doc(), id) {
+                trims.insert(num, t);
+            }
+        }
+    }
     cancelled()?;
-    strip_unverified_pages(&mut orig_doc, &keep_set);
-    let orig_nb = open(without_images(&orig_doc, &plan.touched_orig_xobjects))?;
-    cancelled()?;
-    let orig_exp = if plan.removed_draws.is_empty() {
-        open(orig_doc)?
-    } else {
-        let exp = expected_original(orig_doc, &plan.removed_draws).map_err(ConformanceError::Internal)?;
-        open(exp)?
-    };
-    cancelled()?;
-    let mut out_trimmed = out_doc.clone();
-    strip_unverified_pages(&mut out_trimmed, &keep_set);
-    let out_nb = open(without_images(&out_trimmed, &plan.touched_out_xobjects))?;
-    cancelled()?;
-    let out = open(out_trimmed)?;
-    let docs = Docs { orig_nb, out_nb, orig_exp, out };
+    // the original as loaded is not needed beyond the verified pages
+    if let Original::Loaded(d) = &mut orig {
+        strip_unverified_pages(d, &keep_set);
+    }
     let ink = ink_range(settings);
-
     let mut by_page: HashMap<u32, Vec<&ReplacedImageCheck>> = HashMap::new();
     for c in &plan.replaced_images {
         by_page.entry(c.page).or_default().push(c);
@@ -1182,41 +1641,68 @@ pub fn verify_modified_pages_report(
     let stop = AtomicBool::new(false);
     let failures: Mutex<Vec<ConformanceError>> = Mutex::new(Vec::new());
     let all_metrics: Mutex<Vec<ImageMetrics>> = Mutex::new(Vec::new());
-    let max_page_px = pages
-        .iter()
-        .filter_map(|&p| docs.out.pages().get(p as usize - 1))
-        .map(|page| {
-            let (pw, ph) = page.render_dimensions();
-            let s = f64::from(page_scale(page));
-            f64::from(pw) * s * f64::from(ph) * s
-        })
-        .fold(0.0f64, f64::max);
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
-    if max_page_px > 10_000_000.0 {
-        threads = threads.min(2);
-    }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| ConformanceError::Internal(e.to_string()))?;
     let empty: Vec<&ReplacedImageCheck> = Vec::new();
-    pool.install(|| {
-        pages.par_iter().for_each(|&page| {
-            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let cx = PageCtx { page, capture_debug, settings, ink };
-            let checks = by_page.get(&page).unwrap_or(&empty);
-            match check_page(&docs, page, checks, &cx, cancel) {
-                Ok(m) => {
-                    all_metrics.lock().unwrap_or_else(|p| p.into_inner()).extend(m);
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    progress(n, total);
+    let open = |d: Document| owned_doc_to_pdf_bytes(d).and_then(open_pdf).map_err(ConformanceError::Internal);
+
+    // blocks of pages: the four (five with removals) documents of one block are built,
+    // rendered and freed before the next, so memory follows the block, not the book
+    for block in pages.chunks(VERIFY_BLOCK_PAGES) {
+        cancelled()?;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let block_set: HashSet<u32> = block.iter().copied().collect();
+        let block_removals: HashSet<u32> = removal_pages.intersection(&block_set).copied().collect();
+        // the original as it is, to check that nothing printed went with the removals
+        let orig_true = if block_removals.is_empty() { None } else { Some(open(orig.subset(&block_removals)?)?) };
+        let orig_block = orig.subset(&block_set)?;
+        let orig_nb = open(without_images(&orig_block, &plan.touched_orig_xobjects))?;
+        cancelled()?;
+        let removed: Vec<RemovedDraw> = plan.removed_draws.iter().filter(|r| block_set.contains(&r.page)).cloned().collect();
+        let orig_exp = if removed.is_empty() { open(orig_block)? } else { open(expected_original(orig_block, &removed).map_err(ConformanceError::Internal)?)? };
+        cancelled()?;
+        let out_block = page_subset(out_doc, &block_set);
+        let out_nb = open(without_images(&out_block, &plan.touched_out_xobjects))?;
+        cancelled()?;
+        let out = open(out_block)?;
+        let block_trims: HashMap<u32, Rect> = trims.iter().filter(|(p, _)| block_set.contains(p)).map(|(p, r)| (*p, *r)).collect();
+        let docs = Docs { orig_nb, out_nb, orig_exp, out, orig_true, trims: block_trims };
+
+        let max_page_px = block
+            .iter()
+            .filter_map(|&p| docs.out.pages().get(p as usize - 1))
+            .map(|page| {
+                let (pw, ph) = page.render_dimensions();
+                let s = f64::from(page_scale(page));
+                f64::from(pw) * s * f64::from(ph) * s
+            })
+            .fold(0.0f64, f64::max);
+        let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+        if max_page_px > 10_000_000.0 {
+            threads = threads.min(2);
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| ConformanceError::Internal(e.to_string()))?;
+        pool.install(|| {
+            block.par_iter().for_each(|&page| {
+                if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-                Err(e) => {
-                    stop.store(true, Ordering::Relaxed);
-                    failures.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+                let cx = PageCtx { page, capture_debug, settings, ink };
+                let checks = by_page.get(&page).unwrap_or(&empty);
+                match check_page(&docs, page, checks, &cx, cancel) {
+                    Ok(m) => {
+                        all_metrics.lock().unwrap_or_else(|p| p.into_inner()).extend(m);
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        progress(n, total);
+                    }
+                    Err(e) => {
+                        stop.store(true, Ordering::Relaxed);
+                        failures.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+                    }
                 }
-            }
+            });
         });
-    });
+    }
     cancelled()?;
     let mut failures = failures.into_inner().unwrap_or_else(|p| p.into_inner());
     if !failures.is_empty() {
@@ -1515,7 +2001,9 @@ mod tests {
         assert!(detail(visual(|a, x, y| if (20..70).contains(&x) && (20..70).contains(&y) { 1.0 - a[y * w + x] } else { 0.0 }, &s)).contains("inverted"));
         // moved by 3 px inside its box: a sharp pattern no longer matches, a smooth one is found shifted
         assert!(detail(visual(|a, x, y| a[y * w + x.saturating_sub(3)], &s)).contains("match"));
-        assert!(detail(visual_with(true, |a, x, y| a[y * w + x.saturating_sub(3)], &s)).contains("shifted"));
+        // (with NCC_MIN at 0.95 the smooth shift already fails the correlation, NCC 0.904)
+        let smooth = detail(visual_with(true, |a, x, y| a[y * w + x.saturating_sub(3)], &s));
+        assert!(smooth.contains("shifted") || smooth.contains("does not match"), "{smooth}");
         assert!(visual_with(true, |a, x, y| a[y * w + x], &s).is_ok());
         // much lighter everywhere (lost black): the cell bounds catch it
         assert!(detail(visual(|a, x, y| a[y * w + x] * 0.5, &s)).contains("ink"));
@@ -1524,6 +2012,21 @@ mod tests {
         assert!(visual(|a, x, y| a[y * w + x] * 0.85, &holes).is_ok());
         // a mirrored image does not correlate
         assert!(visual(|a, x, y| if (20..70).contains(&x) { a[y * w + (89 - x)] } else { a[y * w + x] }, &s).is_err());
+    }
+
+    /// Real book (HunterXHunter 10 p. 151): a sparse strip just above the flatness threshold,
+    /// its contrast scaled by K 85 % / DeviceGray, is not "gone"; a really blank one still is.
+    #[test]
+    fn sparse_image_with_lower_black_is_not_gone() {
+        let (w, h) = (100usize, 100usize);
+        // thin dark ticks every 10 rows: contrast just above FLAT_STD once averaged
+        let ia: Vec<f32> = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); if (20..70).contains(&x) && (20..70).contains(&y) && y % 10 == 0 && x % 2 == 0 { 0.44 } else { 0.0 } }).collect();
+        let c = ReplacedImageCheck { page: 1, orig_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], target_ctm: [50.0, 0.0, 0.0, 50.0, 20.0, 20.0], rotation: 0.0, page_res_x: 600.0, page_res_y: 600.0, resize_factor: 1.0, tiled: false };
+        let k = Settings { rewrite_black: true, mask_black_level: 0.85, device_gray: true, ..Settings::default() };
+        let lighter: Vec<f32> = ia.iter().map(|v| v * 0.8).collect();
+        assert!(synthetic_visual(&ia, &lighter, w, h, &c, &k).is_ok(), "{:?}", synthetic_visual(&ia, &lighter, w, h, &c, &k).err());
+        let blank = vec![0f32; w * h];
+        assert!(detail(synthetic_visual(&ia, &blank, w, h, &c, &k)).contains("gone"));
     }
 
     #[test]
@@ -1535,20 +2038,49 @@ mod tests {
         let pd = orig.get_dictionary_mut(page).unwrap();
         pd.set("Contents", cid);
         pd.set("Resources", dictionary! { "XObject" => dictionary! { "Im0" => im, "Strip" => strip } });
+        // the strip (0…20 pt) lies in the bleed, outside the trim box
+        pd.set("TrimBox", vec![30.into(), 30.into(), 470.into(), 470.into()]);
         let (out, new_im) = processed(&orig, page, ORIG_CTM, pattern(false), "", "", BALLOON);
         let mut plan = ConformancePlan {
             modified_pages: vec![1],
             touched_orig_xobjects: [im, strip].into_iter().collect(),
             touched_out_xobjects: [new_im].into_iter().collect(),
             replaced_images: vec![],
-            removed_draws: vec![RemovedDraw { page_id: page, owner_id: None, name_in_owner: "Strip".into(), occurrence: 0 }],
+            removed_draws: vec![RemovedDraw { page: 1, page_id: page, owner_id: None, name_in_owner: "Strip".into(), occurrence: 0, path: vec![] }],
         };
         let ok = verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {});
         assert_eq!(ok.unwrap(), 1);
-        // without declaring the removal the comparison still passes rule 1 (paper got lighter,
-        // not darker), so the expected original only matters for strictness; check it runs
+        // a removal nobody declared: the strip's solid ink turned into paper
         plan.removed_draws.clear();
-        assert!(verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {}).is_ok());
+        match verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {}) {
+            Err(ConformanceError::Failed(f)) => assert!(f.kind == ConformanceFailureKind::Overlay && f.detail.contains("white paper"), "{f:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn removal_with_ink_inside_the_trim_box_fails() {
+        let (mut orig, page, im) = original();
+        let strip = orig.add_object(stencil(pattern(false)));
+        // 40 pt wide, 32 of them outside the trim box (x < 30): mostly outside, yet 8 pt of ink inside
+        let content = format!("q 128 0 0 128 100 100 cm /Im0 Do Q q 40 0 0 40 -2 200 cm /Strip Do Q {BALLOON}");
+        let cid = orig.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let pd = orig.get_dictionary_mut(page).unwrap();
+        pd.set("Contents", cid);
+        pd.set("Resources", dictionary! { "XObject" => dictionary! { "Im0" => im, "Strip" => strip } });
+        pd.set("TrimBox", vec![30.into(), 30.into(), 470.into(), 470.into()]);
+        let (out, new_im) = processed(&orig, page, ORIG_CTM, pattern(false), "", "", BALLOON);
+        let plan = ConformancePlan {
+            modified_pages: vec![1],
+            touched_orig_xobjects: [im, strip].into_iter().collect(),
+            touched_out_xobjects: [new_im].into_iter().collect(),
+            replaced_images: vec![],
+            removed_draws: vec![RemovedDraw { page: 1, page_id: page, owner_id: None, name_in_owner: "Strip".into(), occurrence: 0, path: vec![] }],
+        };
+        match verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {}) {
+            Err(ConformanceError::Failed(f)) => assert_eq!(f.kind, ConformanceFailureKind::Removal, "{f:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

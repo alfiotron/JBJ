@@ -163,6 +163,7 @@ interface JobSummary {
   debugDir: string | null;
   seconds: number;
   untouchedPages: number[];
+  unreadablePages: number[];
   overprintSkippedDg: number;
   inlineImages: number;
   copydotFallbacks: number;
@@ -217,7 +218,11 @@ function jobErrorText(e: string): string {
     const m = detail.match(/\bpage\s+(\d+)\b/);
     if (m) return t("err.job.imagePage", { page: fmt(Number(m[1])) });
   }
-  if (code === "conformanceOverlay" || code === "conformanceImage") {
+  if (code === "structure") {
+    const pageNum = Number(detail.split(":")[0].trim());
+    return Number.isFinite(pageNum) && pageNum > 0 ? t("err.job.structure", { page: fmt(pageNum) }) : t("err.job.structureFile");
+  }
+  if (code === "conformanceOverlay" || code === "conformanceImage" || code === "conformanceRemoval") {
     const pageRaw = detail.split(":")[0].trim();
     const pageNum = Number(pageRaw);
     return t(`err.job.${code}`, { page: Number.isFinite(pageNum) && pageNum > 0 ? fmt(pageNum) : pageRaw });
@@ -257,6 +262,12 @@ function untouchedNote(pages: number[] | undefined): string {
   if (!pages?.length) return "";
   const list = pages.slice(0, 8).map((p) => fmt(p)).join(", ") + (pages.length > 8 ? "…" : "");
   return t(pages.length === 1 ? "prog.note.untouched1" : "prog.note.untouched", { pages: list });
+}
+
+function unreadableNote(pages: number[] | undefined): string {
+  if (!pages?.length) return "";
+  const list = pages.slice(0, 8).map((p) => fmt(p)).join(", ") + (pages.length > 8 ? "…" : "");
+  return t(pages.length === 1 ? "prog.note.unreadable1" : "prog.note.unreadable", { pages: list });
 }
 
 function overprintNote(n: number | undefined): string {
@@ -415,13 +426,14 @@ function simulate() {
         debugDir: null,
         seconds: 0,
         untouchedPages: doc!.analysis!.scan.untouchedPages,
+        unreadablePages: doc!.analysis!.scan.unreadablePages,
         overprintSkippedDg: doc!.analysis!.scan.overprintSkippedDg,
         inlineImages: doc!.analysis!.scan.inlineImages,
         copydotFallbacks: 0,
         specialBitmaps: doc!.analysis!.scan.specialBitmaps,
         blackLevelPercent: Math.round(settings.maskBlackLevel * 100),
         hasSignature: doc!.analysis!.scan.hasSignature,
-        verifiedPages: withVerify ? Math.max(0, pages - doc!.analysis!.scan.untouchedPages.length) : 0,
+        verifiedPages: withVerify ? Math.max(0, pages - doc!.analysis!.scan.untouchedPages.length - doc!.analysis!.scan.unreadablePages.length) : 0,
       };
     }
     render();
@@ -550,6 +562,10 @@ function renderPlan() {
     const formats = s.untouchedFormats.map((f) => f.replace("Decode", "")).join(", ");
     warnings.push(t(s.untouchedPages.length === 1 ? "plan.untouched1" : "plan.untouched", { pages: pagesList, formats }));
   }
+  if (s.unreadablePages.length) {
+    const list = s.unreadablePages.slice(0, 12).map((p) => fmt(p)).join(", ") + (s.unreadablePages.length > 12 ? "…" : "");
+    warnings.push(t(s.unreadablePages.length === 1 ? "plan.unreadable1" : "plan.unreadable", { pages: list }));
+  }
   const extraUnsupported = s.images.filter((i) => !i.pageUntouched && i.unsupported);
   if (extraUnsupported.length > 0) {
     const formats = [...new Set(extraUnsupported.map((i) => i.unsupported!.replace("Decode", "")))].join(", ");
@@ -557,6 +573,12 @@ function renderPlan() {
   }
   if (s.overprintSkippedDg > 0) {
     warnings.push(t(s.overprintSkippedDg === 1 ? "plan.overprint1" : "plan.overprint", { n: fmt(s.overprintSkippedDg) }));
+  }
+  if (s.calibratedGrayOverprint > 0) {
+    warnings.push(t(s.calibratedGrayOverprint === 1 ? "plan.calGrayOverprint1" : "plan.calGrayOverprint", { n: fmt(s.calibratedGrayOverprint) }));
+  }
+  if (s.iccCurveSkippedDg > 0) {
+    warnings.push(t(s.iccCurveSkippedDg === 1 ? "plan.iccCurve1" : "plan.iccCurve", { n: fmt(s.iccCurveSkippedDg) }));
   }
   if (s.inlineImages > 0) {
     warnings.push(t(s.inlineImages === 1 ? "plan.inline1" : "plan.inline", { n: fmt(s.inlineImages) }));
@@ -567,7 +589,7 @@ function renderPlan() {
   if (s.hasSignature) {
     warnings.push(t("plan.signature"));
   }
-  if (workCount() === 0 && s.counts.remove === 0 && s.untouchedPages.length === 0 && s.inlineImages === 0 && s.specialBitmaps === 0) warnings.push(t("plan.nothing"));
+  if (workCount() === 0 && s.counts.remove === 0 && s.untouchedPages.length === 0 && s.unreadablePages.length === 0 && s.inlineImages === 0 && s.specialBitmaps === 0) warnings.push(t("plan.nothing"));
   $("planWarn").hidden = warnings.length === 0;
   $("planWarn").textContent = warnings.join(" ");
 
@@ -622,6 +644,11 @@ function render() {
   $("docPath").hidden = !doc;
   $("btnChange").hidden = !doc;
   $<HTMLButtonElement>("btnChange").disabled = running;
+  // the options of a running job are fixed: the sidebar is locked until it ends
+  const side = document.querySelector<HTMLElement>("aside .side")!;
+  side.inert = running;
+  side.classList.toggle("locked", running);
+  side.title = running ? t("side.locked") : "";
   if (doc) {
     $("docName").removeAttribute("data-i18n");
     $("docMeta").removeAttribute("data-i18n");
@@ -682,6 +709,8 @@ function render() {
     }
     const untouched = untouchedNote(summary.untouchedPages);
     if (untouched) notes.push(untouched);
+    const unreadable = unreadableNote(summary.unreadablePages);
+    if (unreadable) notes.push(unreadable);
     const untouchedUnsupported = a ? a.scan.images.filter((i) => i.pageUntouched && i.unsupported).length : 0;
     const extraUnsupported = Math.max(0, summary.leftUnsupported - untouchedUnsupported);
     if (extraUnsupported > 0) notes.push(t("prog.note.unsupported", { n: fmt(extraUnsupported) }));
@@ -710,7 +739,7 @@ function render() {
     left = errorText(doc.error);
   } else if (a) {
     left = t("prog.ready", { n: fmt(todo) });
-    const notes = [untouchedNote(a.scan.untouchedPages), overprintNote(a.scan.overprintSkippedDg), inlineNote(a.scan.inlineImages), specialNote(a.scan.specialBitmaps), signatureNote(a.scan.hasSignature)].filter(Boolean);
+    const notes = [untouchedNote(a.scan.untouchedPages), unreadableNote(a.scan.unreadablePages), overprintNote(a.scan.overprintSkippedDg), inlineNote(a.scan.inlineImages), specialNote(a.scan.specialBitmaps), signatureNote(a.scan.hasSignature)].filter(Boolean);
     right = notes.join(" · ");
   }
   $("progTitle").textContent = title;
@@ -782,9 +811,9 @@ bindFields(document.querySelector("aside")!, (patch, el) => {
 
 let bannerTimer: number | undefined;
 /** Shows a save problem in the window (not a blocking alert) and puts the saved values back. */
-function showSaveError() {
+function showSaveError(e?: unknown) {
   renderSidebar();
-  showBannerError("err.save");
+  showBannerError(String(e) === "jobRunning" ? "err.jobRunning" : "err.save");
 }
 
 function showBannerError(key: string) {

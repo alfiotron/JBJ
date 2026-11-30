@@ -153,6 +153,16 @@ fn finite_or(v: f64, fallback: f64) -> f64 {
 }
 
 impl Settings {
+    /// True when `next` changes something a running job uses (anything but the language, the
+    /// last folder and the recent files): such changes wait for the job to end.
+    pub fn changes_processing(&self, next: &Settings) -> bool {
+        let mut probe = next.clone();
+        probe.language.clone_from(&self.language);
+        probe.last_path.clone_from(&self.last_path);
+        probe.recent_files.clone_from(&self.recent_files);
+        probe != *self
+    }
+
     /// Brings every value back into a safe range, so a hand-edited or old file never breaks a job.
     pub fn sanitize(&mut self) {
         let d = Settings::default();
@@ -336,6 +346,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jbj-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join(FILE_NAME)
+    }
+
+    #[test]
+    fn processing_changes_are_told_apart_from_ui_ones() {
+        let cur = Settings::default();
+        let ui = Settings { language: "en".into(), last_path: "/tmp".into(), recent_files: vec!["/tmp/a.pdf".into()], ..cur.clone() };
+        assert!(!cur.changes_processing(&ui), "language, last folder and recent files do not touch a job");
+        for next in [
+            Settings { selected_printer: 1, ..cur.clone() },
+            Settings { device_gray: true, ..cur.clone() },
+            Settings { output_prefix: "X_".into(), ..cur.clone() },
+            Settings { conformance_check: true, ..cur.clone() },
+        ] {
+            assert!(cur.changes_processing(&next), "{next:?}");
+        }
     }
 
     #[test]

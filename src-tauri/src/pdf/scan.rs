@@ -12,7 +12,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-const RESOLUTION_EPS: f64 = 0.01;
+/// Largest difference (dpi) between an image and the printer that needs no resample.
+pub const RESOLUTION_EPS: f64 = 0.01;
 const TRIMBOX_TOLERANCE_PT: f64 = 1.5;
 const MOSTLY_OUTSIDE_THRESHOLD: f64 = 0.80;
 /// Forms inside forms deeper than this are ignored (protects against loops).
@@ -160,6 +161,10 @@ pub struct PlacedImage {
     /// True when this draw is inside a `TilingPattern` (`PatternType = 1`) stream.
     #[serde(skip)]
     pub in_pattern: bool,
+    /// The image's stencil `/Mask` is its own ink (`extract::mask_follows_ink`): rebuilt from
+    /// the new pixels when they change.
+    #[serde(skip)]
+    pub mask_follows_ink: bool,
     /// True when this draw is inside an uncolored `TilingPattern` (`PaintType = 2`), where
     /// color operators inside the pattern stream are forbidden by ISO 32000-1.
     #[serde(skip)]
@@ -200,6 +205,37 @@ pub struct FormInvocation {
     pub entry_fill: Fill,
 }
 
+/// Every image `Do` met on a page, also those JBJ leaves alone, as written in the file: what
+/// the structural audit compares between the original and the saved PDF (`pdf::audit`).
+#[derive(Clone, Debug)]
+pub struct DrawRecord {
+    pub page: u32,
+    /// Name of the XObject in its owner's resources.
+    pub name: String,
+    /// Full CTM at the `Do` (unit square → default user space of the page).
+    pub ctm: [f64; 6],
+    /// `/Width`, `/Height` (0 when missing or invalid).
+    pub width: u32,
+    pub height: u32,
+    pub stencil: bool,
+    pub bits: u8,
+    /// Colour space as read from the file (None for stencils or when unreadable).
+    pub cs: Option<ColorSpaceInfo>,
+    /// `/Decode` when present.
+    pub decode: Option<Vec<f64>>,
+    /// Non-stroking fill in force at the `Do` (paints stencils) and overprint state.
+    pub fill: Fill,
+    pub in_pattern: bool,
+    /// Hash of the stored samples (encoded bytes and filter): equal = the same pixels.
+    pub samples: u64,
+    /// Printer dpi on this page's axes and the trim box (for the removal rule).
+    pub page_res: (f64, f64),
+    pub trim: Option<Rect>,
+    /// Explicit `/Mask`: size of a stencil-stream mask, or a colour-key array.
+    pub mask: Option<(u32, u32)>,
+    pub color_key: bool,
+}
+
 pub type VerifiedCandidate = (u32, String, ObjectId, bool, bool, Option<ColorSpaceInfo>, Option<Dictionary>);
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -220,8 +256,21 @@ pub struct ScanResult {
     pub untouched_pages: Vec<u32>,
     /// Unsupported 1-bit format names found on `untouched_pages`.
     pub untouched_formats: Vec<String>,
+    /// Pages whose content (or a form / pattern it draws) cannot be read: a syntax anomaly or an
+    /// unknown filter, also on an inline image. Left byte-for-byte untouched, with everything
+    /// their resources reach, instead of stopping the whole book.
+    pub unreadable_pages: Vec<u32>,
+    /// What could not be read, one line per page of `unreadable_pages` (for the log).
+    #[serde(skip)]
+    pub unreadable_details: Vec<String>,
     /// Draws where `Converti in DeviceGray` was skipped because overprint (`/op` / `/OP`) is active.
     pub overprint_skipped_dg: u32,
+    /// Gray line art in a calibrated space (CalGray / ICC) drawn in overprint, left untouched:
+    /// the split would paint its line art in DeviceCMYK over a residue left in a CIE space.
+    pub calibrated_gray_overprint: u32,
+    /// Gray images where `Converti in DeviceGray` was skipped: the ICC profile's tone curve
+    /// cannot be read, so the tones would change.
+    pub icc_curve_skipped_dg: u32,
     /// 1-bit (or, with `grayscale`, 8-bit gray) inline images (`BI … EI`) left untouched.
     pub inline_images: u32,
     /// Bitmaps inside special contexts (Type 3 glyphs, `/SMask` soft-mask groups, `/AP` annotations) left untouched.
@@ -242,6 +291,9 @@ pub struct ScanResult {
     /// Indirect Form XObject ids skipped due to recursion / max depth or shared with untouched pages.
     #[serde(skip)]
     pub untouched_forms: HashSet<ObjectId>,
+    /// Every image draw in walk order, page by page (see [`DrawRecord`]).
+    #[serde(skip)]
+    pub draws: Vec<DrawRecord>,
 }
 
 #[derive(Debug)]
@@ -453,7 +505,7 @@ pub fn mostly_outside_trim(trim: Option<&Rect>, placed: &Rect) -> bool {
 }
 
 /// Round half-even to 3 decimals (Java `BigDecimal.setScale(3, HALF_EVEN)`).
-fn round3(v: f64) -> f64 {
+pub fn round3(v: f64) -> f64 {
     (v * 1000.0).round_ties_even() / 1000.0
 }
 
@@ -527,6 +579,8 @@ struct Owner {
 }
 
 struct PageWalker<'a> {
+    /// Set when the walk stopped on content it cannot read (see [`ScanResult::unreadable_pages`]).
+    syntax_error: Option<String>,
     doc: &'a Document,
     opts: &'a ScanOptions,
     page: u32,
@@ -549,6 +603,8 @@ struct PageWalker<'a> {
     page_form_ids: Vec<ObjectId>,
     page_already_ok: u32,
     page_overprint_skipped_dg: u32,
+    page_calibrated_gray_overprint: u32,
+    page_icc_curve_skipped_dg: u32,
     page_inline_images: u32,
     page_special_bitmaps: u32,
     out: &'a mut ScanResult,
@@ -590,6 +646,7 @@ fn inherit_parent_resources(doc: &Document, parent: &Dictionary, child: &mut Dic
 impl<'a> PageWalker<'a> {
     fn new(doc: &'a Document, opts: &'a ScanOptions, page: u32, page_id: ObjectId, out: &'a mut ScanResult) -> Self {
         Self {
+            syntax_error: None,
             doc,
             opts,
             page,
@@ -612,13 +669,96 @@ impl<'a> PageWalker<'a> {
             page_form_ids: Vec::new(),
             page_already_ok: 0,
             page_overprint_skipped_dg: 0,
+            page_calibrated_gray_overprint: 0,
+            page_icc_curve_skipped_dg: 0,
             page_inline_images: 0,
             page_special_bitmaps: 0,
             out,
         }
     }
 
+    /// Records content the walk cannot read; the page is then left untouched (see [`Self::run`]).
+    fn syntax(&mut self, e: String) -> String {
+        if self.syntax_error.is_none() {
+            self.syntax_error = Some(e.clone());
+        }
+        e
+    }
+
+    /// Walks the page. Content it cannot read (syntax, an unknown filter, also inline) leaves
+    /// the page byte-for-byte untouched with a note instead of failing the book; anything else
+    /// (a damaged image, a broken page tree) still fails.
     fn run(&mut self) -> Result<(), String> {
+        let marks = (self.out.images.len(), self.out.draws.len(), self.out.form_invocations.len(), self.out.verified_candidates.len());
+        let seen = (self.out.images_seen, self.out.bitmaps_seen, self.out.grayscale_seen);
+        let r = self.run_inner();
+        let Err(detail) = r else { return Ok(()) };
+        let Some(what) = self.syntax_error.take() else { return Err(detail) };
+        // forget what the partial walk found on this page, protect everything it may draw
+        self.out.images.truncate(marks.0);
+        self.out.draws.truncate(marks.1);
+        self.out.form_invocations.truncate(marks.2);
+        self.out.verified_candidates.truncate(marks.3);
+        (self.out.images_seen, self.out.bitmaps_seen, self.out.grayscale_seen) = seen;
+        self.owners.clear();
+        self.protect_page_resources();
+        self.out.untouched_page_ids.insert(self.page_id);
+        self.out.unreadable_pages.push(self.page);
+        self.out.unreadable_details.push(format!("page {}: {what}", self.page));
+        Ok(())
+    }
+
+    /// Every image and form the page's resources reach (through forms, patterns and their
+    /// resources, inherited ones included) is left untouched: the part of the content that
+    /// could not be read may draw any of them.
+    fn protect_page_resources(&mut self) {
+        let doc = self.doc;
+        let mut stack: Vec<&Dictionary> = Vec::new();
+        let mut seen: HashSet<ObjectId> = HashSet::new();
+        let page_res = doc.get_page_resources(self.page_id).ok();
+        if let Some((d, ids)) = &page_res {
+            stack.extend(d.iter());
+            stack.extend(ids.iter().filter_map(|id| doc.get_dictionary(*id).ok()));
+        }
+        let mut cur = doc.get_dictionary(self.page_id).ok().and_then(|d| d.get(b"Parent").ok()).and_then(|o| o.as_reference().ok());
+        let mut guard = HashSet::new();
+        while let Some(id) = cur {
+            if !guard.insert(id) || guard.len() > 64 {
+                break;
+            }
+            let Ok(node) = doc.get_dictionary(id) else { break };
+            if let Some(r) = node.get(b"Resources").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) {
+                stack.push(r);
+            }
+            cur = node.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+        }
+        while let Some(res) = stack.pop() {
+            for key in [&b"XObject"[..], b"Pattern"] {
+                let Some(dict) = res.get(key).ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) else { continue };
+                for (_, v) in dict.iter() {
+                    let Ok(id) = v.as_reference() else { continue };
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let Ok(st) = doc.get_object(id).and_then(|o| o.as_stream()) else { continue };
+                    match st.dict.get(b"Subtype").ok().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok()) {
+                        Some(b"Image") => {
+                            self.out.untouched_xobjects.insert(id);
+                        }
+                        _ => {
+                            // a form, or a tiling pattern: its own resources may draw more
+                            self.out.untouched_forms.insert(id);
+                            if let Some(r) = st.dict.get(b"Resources").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) {
+                                stack.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_inner(&mut self) -> Result<(), String> {
         let doc = self.doc;
         let rot = page_rotation(doc, self.page_id)?;
         if matches!(rot, 90 | 270) {
@@ -660,7 +800,7 @@ impl<'a> PageWalker<'a> {
                 cur = node.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
             }
         }
-        let content = content::page_bytes(doc, self.page_id)?;
+        let content = content::page_bytes(doc, self.page_id).map_err(|e| self.syntax(e))?;
         self.walk(&content, resources.as_ref(), 0, Affine::IDENTITY, Fill::default())?;
         self.inspect_annotations(resources.as_ref(), 0);
         self.owners.clear();
@@ -696,6 +836,8 @@ impl<'a> PageWalker<'a> {
         } else {
             self.out.already_ok += self.page_already_ok;
             self.out.overprint_skipped_dg += self.page_overprint_skipped_dg;
+            self.out.calibrated_gray_overprint += self.page_calibrated_gray_overprint;
+            self.out.icc_curve_skipped_dg += self.page_icc_curve_skipped_dg;
             self.out.inline_images += self.page_inline_images;
             self.out.special_bitmaps += self.page_special_bitmaps;
         }
@@ -704,7 +846,7 @@ impl<'a> PageWalker<'a> {
 
     /// Interprets q / Q / cm / Do / scn / SCN / Tf / gs and fill + overprint state using JBJ's single strict parser.
     fn walk(&mut self, content: &[u8], resources: Option<&Dictionary>, scope_tag: usize, start: Affine, start_fill: Fill) -> Result<(), String> {
-        let ops = content::ops_with_resources(content, self.doc, resources)?;
+        let ops = content::ops_with_resources(content, self.doc, resources).map_err(|e| self.syntax(e))?;
         let mut ctm = start;
         let mut fill = start_fill;
         let mut saved: Vec<(Affine, Fill)> = Vec::new();
@@ -868,7 +1010,7 @@ impl<'a> PageWalker<'a> {
                     entry_fill: fill.clone(),
                 });
             }
-            self.owners.push(Owner { id, kind, key, name: local, incremental, accumulated });
+            self.owners.push(Owner { id, kind, key, name: local.clone(), incremental, accumulated });
 
             let form_matrix = dict
                 .get(b"Matrix")
@@ -878,7 +1020,7 @@ impl<'a> PageWalker<'a> {
                 .filter(|v| v.len() == 6)
                 .map(|v| Affine::new(v[0], v[1], v[2], v[3], v[4], v[5]))
                 .unwrap_or(Affine::IDENTITY);
-            let content = content::stream_bytes(doc, stream)?;
+            let content = content::stream_bytes(doc, stream).map_err(|e| self.syntax(format!("form /{local}: {e}")))?;
             if let Some(i) = id {
                 self.form_ids.push(i);
             }
@@ -974,13 +1116,13 @@ impl<'a> PageWalker<'a> {
         });
 
         let paint_type = dict.get(b"PaintType").ok().map(|p| deref(doc, p)).and_then(|p| p.as_i64().ok()).unwrap_or(1);
-        self.owners.push(Owner { id: Some(pid), kind: OwnerType::Pattern, key, name: local, incremental, accumulated });
+        self.owners.push(Owner { id: Some(pid), kind: OwnerType::Pattern, key, name: local.clone(), incremental, accumulated });
         self.pattern_depth += 1;
         if paint_type == 2 {
             self.uncolored_pattern_depth += 1;
         }
         self.form_ids.push(pid);
-        let content = content::stream_bytes(doc, stream);
+        let content = content::stream_bytes(doc, stream).map_err(|e| self.syntax(format!("pattern /{local}: {e}")));
         let walk_res = content.and_then(|bytes| {
             self.walk(&bytes, Some(own_res.as_ref().unwrap_or(res)), next_scope, start_ctm, Fill::default())
         });
@@ -1218,6 +1360,47 @@ impl<'a> PageWalker<'a> {
         format!("{base}_{a}")
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_draw(&mut self, name: &str, stream: &lopdf::Stream, cs: Option<ColorSpaceInfo>, stencil: bool, bits: u8, ctm: Affine, fill: &Fill) {
+        use std::hash::{Hash, Hasher};
+        let doc = self.doc;
+        let dict = &stream.dict;
+        let dim = |k: &[u8]| dict.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok()).filter(|&v| v > 0 && v <= u32::MAX as i64).unwrap_or(0) as u32;
+        let decode = dict
+            .get(b"Decode")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_array().ok())
+            .map(|a| a.iter().filter_map(|x| num(deref(doc, x))).collect::<Vec<_>>());
+        let mask_obj = dict.get(b"Mask").ok().map(|o| deref(doc, o));
+        let color_key = matches!(mask_obj, Some(Object::Array(_)));
+        let mask = mask_obj.and_then(|o| o.as_stream().ok()).map(|m| {
+            let md = |k: &[u8]| m.dict.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok()).filter(|&v| v > 0 && v <= u32::MAX as i64).unwrap_or(0) as u32;
+            (md(b"Width"), md(b"Height"))
+        });
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        super::extract::filters(doc, dict).hash(&mut h);
+        stream.content.hash(&mut h);
+        self.out.draws.push(DrawRecord {
+            page: self.page,
+            name: name.to_string(),
+            ctm: ctm.to_array(),
+            width: dim(b"Width"),
+            height: dim(b"Height"),
+            stencil,
+            bits,
+            cs,
+            decode,
+            fill: fill.clone(),
+            in_pattern: self.pattern_depth > 0,
+            samples: h.finish(),
+            page_res: (self.page_res_x, self.page_res_y),
+            trim: self.trim,
+            mask,
+            color_key,
+        });
+    }
+
     fn image(&mut self, (local, occurrence): (&str, u32), id: Option<ObjectId>, stream: &lopdf::Stream, res: &Dictionary, ctm: Affine, fill: &Fill) -> Result<(), String> {
         let doc = self.doc;
         let opts = self.opts;
@@ -1232,6 +1415,7 @@ impl<'a> PageWalker<'a> {
             dict.get(b"ColorSpace").ok().and_then(|o| colorspace::read(doc, o, Some(res), 0))
         };
 
+        self.record_draw(local, stream, if is_stencil { None } else { cs.clone() }, is_stencil, bits, ctm, fill);
         self.out.images_seen += 1;
         if bitmap {
             self.out.bitmaps_seen += 1;
@@ -1302,7 +1486,14 @@ impl<'a> PageWalker<'a> {
         // Never drop pattern images as "outside TrimBox": tiling patterns repeat across their whole painted path.
         let should_remove = !in_pattern && opts.remove_outside_trim && mostly_outside_trim(self.trim.as_ref(), &Rect::placed(ctm));
         let needs_resize = opts.enable_resize && !should_remove && !correct;
-        let has_mask = !is_stencil && dict.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null));
+        let any_mask = !is_stencil && dict.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null));
+        // a bitmap whose stencil /Mask is its own ink (white transparent): processed like any
+        // bitmap, the mask rebuilt from the new pixels (real book: Giant Killing 60)
+        // (pixels are read only when something may be done to the image: not for the
+        // structural audit's walk of the saved file)
+        let may_process = opts.enable_resize || opts.lighten_solid_blacks || opts.rewrite_black || opts.device_gray;
+        let mask_follows_ink = any_mask && bitmap && !should_remove && may_process && super::extract::mask_follows_ink(doc, stream, cs.as_ref()).is_some();
+        let has_mask = any_mask && !mask_follows_ink;
         let has_smask_matte = dict
             .get(b"SMask")
             .ok()
@@ -1311,7 +1502,11 @@ impl<'a> PageWalker<'a> {
             .is_some_and(|s| s.dict.has(b"Matte"));
         let cs_safe_for_dg = !has_mask && !has_smask_matte && colorspace::safe_for_device_gray(cs.as_ref(), bitmap);
         let ink_is_black = if is_stencil {
-            true // the real fill is in the content stream; checked when writing (step 6)
+            // a stencil prints the fill in force at its `Do`: only a black one gets the
+            // blue-noise holes or the K value. A white (paper) stencil over solid black would
+            // show the black through its holes (real book: a white mask knocking out a K 100
+            // block); a spot or coloured one is not the toner black the holes are for.
+            fill.is_black()
         } else if bitmap {
             colorspace::bitmap_ink_is_black(cs.as_ref())
         } else {
@@ -1322,10 +1517,20 @@ impl<'a> PageWalker<'a> {
         } else if ctm.has_shear() {
             Some("shear".into())
         } else {
-            super::extract::unsupported_pixel_format(doc, dict, bitmap, is_stencil, bits, cs.as_ref())
+            super::extract::unsupported_pixel_format_with_mask(doc, dict, bitmap, is_stencil, bits, cs.as_ref(), mask_follows_ink)
         };
         if !bitmap && !should_remove && unsupported.is_none() {
             match super::extract::is_grayscale_line_art(doc, stream, cs.as_ref(), Some(res)) {
+                Ok(true) if fill.overprint && cs.as_ref().is_some_and(|c| matches!(c.name.as_str(), "CalGray" | "ICCBased")) => {
+                    // the split paints the line art in DeviceCMYK K (overprint keeps the plates
+                    // under it) while the residue would stay in a CIE space the RIP converts
+                    // on its own: two renderings of one image. Left as it is.
+                    self.page_calibrated_gray_overprint += 1;
+                    if let Some(oid) = id {
+                        self.out.untouched_xobjects.insert(oid);
+                    }
+                    return Ok(());
+                }
                 Ok(true) => {}
                 Ok(false) => {
                     if let Some(oid) = id {
@@ -1344,7 +1549,17 @@ impl<'a> PageWalker<'a> {
         // Color operators (K rewrite / DeviceGray) are illegal inside uncolored tiling patterns (PaintType = 2).
         let needs_black_change = !has_mask && (opts.lighten_solid_blacks || (!uncolored_pattern && opts.rewrite_black)) && !should_remove && (bitmap || opts.grayscale) && ink_is_black;
         let stencil_or_image_black = if is_stencil { fill.is_black() } else { ink_is_black };
-        let would_device_gray = !uncolored_pattern && opts.device_gray && !should_remove && cs_safe_for_dg && stencil_or_image_black;
+        let mut would_device_gray = !uncolored_pattern && opts.device_gray && !should_remove && cs_safe_for_dg && stencil_or_image_black;
+        // a gray image keeps its tones only through the curve of its profile: without a
+        // readable one, no DeviceGray (1-bit images only use the two ends of the curve)
+        if would_device_gray && !bitmap && !is_stencil {
+            if let Ok(cs_obj) = dict.get(b"ColorSpace") {
+                if colorspace::gray_tone(doc, cs_obj, Some(res)) == colorspace::GrayTone::Unreadable {
+                    would_device_gray = false;
+                    self.page_icc_curve_skipped_dg += 1;
+                }
+            }
+        }
         // Overprint safety: DeviceGray would knock out CMY underlays because /op /OPM only protect CMYK.
         let overprint_skipped_dg = would_device_gray && fill.overprint && unsupported.is_none();
         let needs_device_gray = would_device_gray && !fill.overprint;
@@ -1441,6 +1656,7 @@ impl<'a> PageWalker<'a> {
             overprint_skipped_dg,
             active_overprint: fill.overprint,
             in_pattern,
+            mask_follows_ink,
             uncolored_pattern,
             matrix_chain,
             resolved_cs: cs,

@@ -175,14 +175,32 @@ fn get_settings(app: AppHandle) -> Settings {
 /// Saves only the keys present in `patch`; returns the saved (validated) settings.
 #[tauri::command]
 async fn save_settings(app: AppHandle, patch: serde_json::Value) -> Result<Settings, String> {
-    let next = current(&app).merged(&patch)?;
+    let cur = current(&app);
+    let next = cur.merged(&patch)?;
+    if job_running(&app) && cur.changes_processing(&next) {
+        return Err("jobRunning".into());
+    }
     commit(&app, next)
+}
+
+fn job_running(app: &AppHandle) -> bool {
+    app.state::<JobState>().0.lock().unwrap().is_some()
+}
+
+/// Whether a job is running (the Settings window asks when it opens; later it follows `job-running`).
+#[tauri::command]
+fn is_job_running(app: AppHandle) -> bool {
+    job_running(&app)
 }
 
 /// Restores the default processing options and printers (keeps language and last folder).
 #[tauri::command]
 async fn reset_settings(app: AppHandle) -> Result<Settings, String> {
-    let next = current(&app).reset();
+    let cur = current(&app);
+    let next = cur.reset();
+    if job_running(&app) && cur.changes_processing(&next) {
+        return Err("jobRunning".into());
+    }
     commit(&app, next)
 }
 
@@ -260,6 +278,7 @@ async fn start_job(app: AppHandle, path: String, output: String) -> Result<job::
         }
         *running = Some(cancel.clone());
     }
+    let _ = app.emit("job-running", true);
     stop_active_analysis(&app);
     let s = current(&app);
     let dir = log_dir(&app);
@@ -285,6 +304,7 @@ async fn start_job(app: AppHandle, path: String, output: String) -> Result<job::
     .map_err(|e| e.to_string())
     .and_then(|r| r);
     *app.state::<JobState>().0.lock().unwrap() = None;
+    let _ = app.emit("job-running", false);
     result
 }
 
@@ -388,6 +408,7 @@ pub fn run() {
             get_settings,
             save_settings,
             reset_settings,
+            is_job_running,
             effective_language,
             set_ui_state,
             analyze_pdf,

@@ -236,7 +236,10 @@ fn put_long(b: &mut Vec<u8>, tag: u16, v: u32) {
 /// PackBits 1-bit TIFF, same layout as the Java `saveTiffPackBits` (width/height as LONG
 /// so images wider than 65535 px stay valid).
 pub fn write(bm: &Bitmap) -> Vec<u8> {
-    let c = packbits_compress(&bm.data);
+    // TIFF 6.0: PackBits packs each row separately, never across row boundaries (libtiff
+    // refuses scanlines whose runs spill into the next row)
+    let rb = Bitmap::bytes_per_row(bm.width).max(1);
+    let c: Vec<u8> = bm.data.chunks(rb).flat_map(packbits_compress).collect();
     let ifd_size = 2 + 12 * 7 + 4;
     let mut out = Vec::with_capacity(8 + ifd_size + c.len());
     out.extend_from_slice(b"II");
@@ -299,6 +302,35 @@ mod tests {
         assert!(c.len() < d.len() / 4);
         assert_eq!(packbits_decompress(&c, d.len()), d);
         assert_eq!(packbits_decompress(&packbits_compress(&[]), 0), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn packbits_runs_stop_at_row_ends() {
+        // a solid image: one run would cover every row; each row must decode on its own
+        let bm = Bitmap::from_bools(&vec![true; 400 * 9], 400, 9, 1);
+        let t = write(&bm);
+        let rb = Bitmap::bytes_per_row(400);
+        let mut c = &t[8 + 2 + 12 * 7 + 4..];
+        for _ in 0..9 {
+            // decode exactly one row and count the bytes it took
+            let (mut got, mut used) = (0usize, 0usize);
+            while got < rb {
+                let n = c[used] as i8;
+                if n >= 0 {
+                    got += n as usize + 1;
+                    used += n as usize + 2;
+                } else if n != -128 {
+                    got += (1 - n as isize) as usize;
+                    used += 2;
+                } else {
+                    used += 1;
+                }
+            }
+            assert_eq!(got, rb, "a run crosses the row end");
+            c = &c[used..];
+        }
+        assert!(c.is_empty());
+        assert_eq!(read(&t).unwrap(), bm);
     }
 
     #[test]

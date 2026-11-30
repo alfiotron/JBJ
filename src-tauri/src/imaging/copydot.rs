@@ -375,9 +375,78 @@ pub fn resample(ink: &[u8], sw: usize, sh: usize, sx: f64, sy: f64, dw: usize, d
     Ok(output)
 }
 
+/// Output columns the source actually reaches (at least half a column of coverage) when a
+/// `sw`-pixel row is resampled with ratio `sx` to `dw` columns. With a ratio that is not a
+/// fraction n/d (d ≤ 40) the horizontal phases are quantised to 1/40 source pixel and the
+/// source can end a few columns before `dw` (6166 → 6286 px: 3 columns): [`resample`] leaves
+/// them white, as the original toolkit does.
+pub fn covered_columns(sw: usize, sx: f64, sy: f64, dw: usize) -> Result<usize, &'static str> {
+    let f = parameters(sx, sy)?;
+    let src_stride = sw.div_ceil(8);
+    let core_width = dw.div_ceil(8) * 8;
+    let horizontal = Horizontal::new(src_stride, core_width, sx, &f)?;
+    let mut row = vec![0xFFu8; src_stride];
+    if sw % 8 != 0 {
+        row[src_stride - 1] = 0xFFu8 << (8 - sw % 8);
+    }
+    let mut cov = vec![0i32; core_width];
+    horizontal.row(&row, &mut cov);
+    let cov = &cov[..dw.min(core_width)];
+    let full = cov.iter().copied().max().unwrap_or(0);
+    Ok(cov.iter().rposition(|&c| c > 0 && 2 * c >= full).map_or(0, |i| i + 1))
+}
+
+/// [`resample`], then the columns on the right that the source does not reach (see
+/// [`covered_columns`]) repeat the last column reached, so an image keeps its ink up to its
+/// right edge instead of ending in a white strip. [`resample`] itself stays bit-exact.
+pub fn resample_edge_filled(ink: &[u8], sw: usize, sh: usize, sx: f64, sy: f64, dw: usize, dh: usize) -> Result<Vec<u8>, &'static str> {
+    let mut out = resample(ink, sw, sh, sx, sy, dw, dh)?;
+    let covered = covered_columns(sw, sx, sy, dw)?;
+    if covered == 0 || covered >= dw {
+        return Ok(out);
+    }
+    let stride = dw.div_ceil(8);
+    let last = covered - 1;
+    for row in out.chunks_mut(stride) {
+        let white = row[last >> 3] & (128u8 >> (last & 7)) != 0;
+        for x in covered..dw {
+            let bit = 128u8 >> (x & 7);
+            if white {
+                row[x >> 3] |= bit;
+            } else {
+                row[x >> 3] &= !bit;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_filled_reaches_the_right_edge() {
+        // a solid black row: Copydot alone ends 3 columns short at this ratio
+        for (sw, dw) in [(6166usize, 6286usize), (2000, 2039), (1000, 1020), (6166, 6000)] {
+            let (sh, dh) = (12, 12);
+            let ink = pattern(sw, sh, |_, _| true);
+            let sx = sw as f64 / dw as f64;
+            let plain = resample(&ink, sw, sh, sx, 1.0, dw, dh).unwrap();
+            let filled = resample_edge_filled(&ink, sw, sh, sx, 1.0, dw, dh).unwrap();
+            let stride = dw.div_ceil(8);
+            let white = |o: &[u8], x: usize, y: usize| o[y * stride + x / 8] & (0x80 >> (x % 8)) != 0;
+            let tail = (0..dw).rev().take_while(|&x| white(&plain, x, 6)).count();
+            if (sw, dw) == (6166, 6286) {
+                assert_eq!(tail, 3, "the toolkit's own white tail");
+            }
+            for y in 0..dh {
+                assert!((0..dw).all(|x| !white(&filled, x, y)), "{sw}→{dw}: white left at row {y}");
+                // only the tail changes
+                assert_eq!(filled[y * stride..y * stride + (dw - tail) / 8], plain[y * stride..y * stride + (dw - tail) / 8]);
+            }
+        }
+    }
 
     fn pattern(w: usize, h: usize, black: impl Fn(usize, usize) -> bool) -> Vec<u8> {
         let stride = w.div_ceil(8);

@@ -38,7 +38,10 @@ export interface ScanResult {
   unsupported: number;
   untouchedPages: number[];
   untouchedFormats: string[];
+  unreadablePages: number[];
   overprintSkippedDg: number;
+  calibratedGrayOverprint: number;
+  iccCurveSkippedDg: number;
   inlineImages: number;
   specialBitmaps: number;
   hasSignature: boolean;
@@ -106,7 +109,7 @@ async function previewAnalysis(path: string, s: Settings, onPage: (p: number, t:
     scan: {
       pages, imagesSeen: pages + 12, bitmapsSeen: pages + 4, grayscaleSeen: 8, alreadyOk: 4, images,
       counts: { remove, resize: images.filter((i) => !i.pageUntouched && i.action === "resize").length, lightenOnly: 0, deviceGrayOnly: 0 },
-      unsupported: untouchedPages.length, untouchedPages, untouchedFormats: untouchedPages.length ? ["JBIG2Decode"] : [], overprintSkippedDg: 0, inlineImages: 0, specialBitmaps: 0, hasSignature: false,
+      unsupported: untouchedPages.length, untouchedPages, untouchedFormats: untouchedPages.length ? ["JBIG2Decode"] : [], unreadablePages: [], overprintSkippedDg: 0, calibratedGrayOverprint: 0, iccCurveSkippedDg: 0, inlineImages: 0, specialBitmaps: 0, hasSignature: false,
     },
   };
 }

@@ -71,12 +71,26 @@ pub fn unsupported_pixel_format(
     bits: u8,
     cs: Option<&ColorSpaceInfo>,
 ) -> Option<String> {
+    unsupported_pixel_format_with_mask(doc, d, bitmap, is_stencil, bits, cs, false)
+}
+
+/// As [`unsupported_pixel_format`]; `mask_follows_ink` accepts a `/Mask` that [`mask_follows_ink`]
+/// recognised (it is rebuilt from the new pixels).
+pub fn unsupported_pixel_format_with_mask(
+    doc: &Document,
+    d: &Dictionary,
+    bitmap: bool,
+    is_stencil: bool,
+    bits: u8,
+    cs: Option<&ColorSpaceInfo>,
+    mask_follows_ink: bool,
+) -> Option<String> {
     if d.get(b"SMask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null))
         || int_of(doc, d, b"SMaskInData").unwrap_or(0) != 0
     {
         return Some("SMask".into());
     }
-    if !is_stencil && d.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null)) {
+    if !is_stencil && !mask_follows_ink && d.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null)) {
         return Some("Mask".into());
     }
     if !bitmap {
@@ -86,6 +100,11 @@ pub fn unsupported_pixel_format(
         if bits != 8 {
             return Some(format!("{bits}-bit"));
         }
+    }
+    // 1 bit per component in RGB / CMYK / DeviceN…: several bits per pixel, while the bitmap
+    // code reads and writes one (its samples would be cut and misread)
+    if bitmap && !is_stencil && cs.is_some_and(|c| c.indexed.is_none() && c.components > 1) {
+        return Some("1-bit multi-channel".into());
     }
     let f = filters(doc, d);
     for x in &f {
@@ -133,6 +152,60 @@ pub fn unsupported_pixel_format(
         return Some(unknown.clone());
     }
     None
+}
+
+/// The stencil stream of a 1-bit image's explicit `/Mask`, when it can be rebuilt from the
+/// image's own pixels: same size, readable, and opaque exactly where the image prints ink
+/// (a "bitmap with transparent white", as exported by layout programs: black pixels opaque,
+/// white ones show what is under). Resampling or lightening the image then only needs the
+/// same pixels as the mask. Any other mask (another size, soft edges, other shapes) is not.
+pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceInfo>) -> Option<Stream> {
+    let d = &image.dict;
+    let int = |d: &Dictionary, k: &[u8]| d.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok());
+    if matches!(d.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()), Some(true)) || int(d, b"BitsPerComponent") != Some(1) {
+        return None;
+    }
+    // one sample per pixel (several channels at 1 bit are not bitmaps here)
+    if cs.is_some_and(|c| c.indexed.is_none() && c.components > 1) {
+        return None;
+    }
+    let mask = d.get(b"Mask").ok().map(|o| deref(doc, o))?.as_stream().ok()?;
+    let md = &mask.dict;
+    let is_mask = matches!(md.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()), Some(true));
+    if !is_mask || int(md, b"Width") != int(d, b"Width") || int(md, b"Height") != int(d, b"Height") {
+        return None;
+    }
+    if unsupported_pixel_format(doc, md, true, true, 1, None).is_some() || unsupported_pixel_format(doc, d, true, false, 1, cs).is_some_and(|u| u != "Mask") {
+        return None;
+    }
+    let img = bitmap(doc, image, cs, false).ok()?;
+    let msk = bitmap(doc, mask, None, true).ok()?;
+    if (img.width, img.height) != (msk.width, msk.height) || img.width == 0 {
+        return None;
+    }
+    // `photometric` says which bit is ink (image) / painted (mask): same → equal bits, else complementary
+    let flip = if img.photometric == msk.photometric { 0x00u8 } else { 0xFF };
+    let bpr = Bitmap::bytes_per_row(img.width);
+    let full = img.width as usize / 8;
+    let tail = if img.width % 8 == 0 { 0u8 } else { 0xFFu8 << (8 - img.width % 8) };
+    for y in 0..img.height as usize {
+        let (a, b) = (&img.data[y * bpr..(y + 1) * bpr], &msk.data[y * bpr..(y + 1) * bpr]);
+        if a[..full].iter().zip(&b[..full]).any(|(x, m)| x ^ flip != *m) {
+            return None;
+        }
+        if tail != 0 && ((a[full] ^ flip) & tail) != (b[full] & tail) {
+            return None;
+        }
+    }
+    Some(mask.clone())
+}
+
+/// The stencil `/Mask` for new pixels of an image whose mask follows its ink: the same
+/// pixels, packed with the polarity of the original mask (its /Decode is kept).
+pub fn mask_for_pixels(original_mask: &Dictionary, doc: &Document, pixels: &Bitmap) -> Bitmap {
+    let painted = empty_bit(doc, original_mask, None, true);
+    let data = if pixels.photometric == painted { pixels.data.clone() } else { pixels.data.iter().map(|b| !b).collect() };
+    Bitmap { width: pixels.width, height: pixels.height, photometric: painted, data }
 }
 
 /// /DecodeParms for the filter at `index` (dictionary or array of dictionaries).
@@ -341,10 +414,11 @@ pub fn verify_image_stream(
 }
 
 /// Heuristic for "Grigi che sono tratto" (`grayscale` mode): requires at least some near-black
-/// ink (`0..=4`) and rejects continuous-tone photographs whose histogram spreads smoothly across
-/// midtones without dominant B/W paper/ink.
-pub fn is_grayscale_line_art_pixels(px: &[u8]) -> bool {
-    if px.is_empty() {
+/// ink (`0..=4`), rejects continuous-tone photographs whose histogram spreads smoothly across
+/// midtones without dominant B/W paper/ink, and images where tones shade into the black
+/// (see [`shading_contour`]). `px` is `width` samples per row.
+pub fn is_grayscale_line_art_pixels(px: &[u8], width: usize) -> bool {
+    if px.is_empty() || width == 0 {
         return false;
     }
     let mut hist = [0usize; 256];
@@ -359,7 +433,64 @@ pub fn is_grayscale_line_art_pixels(px: &[u8]) -> bool {
     let bw: usize = hist[0..=15].iter().sum::<usize>() + hist[240..=255].iter().sum::<usize>();
     let min_bin = (total / 2000).max(1);
     let distinct_midtones = hist[16..=239].iter().filter(|&&c| c >= min_bin).count();
-    !(distinct_midtones >= 64 && (bw as f64 / total as f64) < 0.75)
+    if distinct_midtones >= 64 && (bw as f64 / total as f64) < 0.75 {
+        return false;
+    }
+    shading_contour(px, width) < SHADING_CONTOUR_MAX
+}
+
+/// A connected contour this long (pixels, see [`shading_contour`]) means a shading, not line art.
+const SHADING_CONTOUR_MAX: usize = 48;
+
+/// Longest connected contour (pixels, 8-connected) the split at 4 / 5 would draw inside a
+/// shading: near-black pixels (0–4) next to a dark tone (5–24) that goes on, dark, for at least
+/// one more pixel in the same direction. There an airbrushed shadow or a photo's dark part would
+/// get a hard edge where its darkest pixels turn into a 1-bit mask. A line-art edge, crisp or
+/// soft, leaves the dark band within one pixel (0 → 12 → 90 …), and scan noise touches it only
+/// in scattered pixels; a manga screentone is far lighter than 24.
+pub fn shading_contour(px: &[u8], width: usize) -> usize {
+    let height = px.len() / width.max(1);
+    let dark = |v: u8| (5..=24).contains(&v);
+    let at = |x: isize, y: isize| -> Option<u8> { (x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height).then(|| px[y as usize * width + x as usize]) };
+    let mut contour = vec![false; width * height];
+    for y in 0..height as isize {
+        for x in 0..width as isize {
+            if px[y as usize * width + x as usize] > 4 {
+                continue;
+            }
+            contour[y as usize * width + x as usize] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|&(dx, dy)| at(x + dx, y + dy).is_some_and(dark) && at(x + 2 * dx, y + 2 * dy).is_some_and(dark));
+        }
+    }
+    let mut longest = 0usize;
+    let mut stack = Vec::new();
+    for start in 0..contour.len() {
+        if !contour[start] {
+            continue;
+        }
+        contour[start] = false;
+        stack.push(start);
+        let mut size = 0usize;
+        while let Some(i) = stack.pop() {
+            size += 1;
+            let (x, y) = ((i % width) as isize, (i / width) as isize);
+            for dy in -1..=1isize {
+                for dx in -1..=1isize {
+                    let (xx, yy) = (x + dx, y + dy);
+                    if xx >= 0 && yy >= 0 && (xx as usize) < width && (yy as usize) < height {
+                        let j = yy as usize * width + xx as usize;
+                        if contour[j] {
+                            contour[j] = false;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        longest = longest.max(size);
+    }
+    longest
 }
 
 /// Reads an 8-bit grayscale stream and checks whether it contains extractable line art.
@@ -369,8 +500,8 @@ pub fn is_grayscale_line_art(
     resolved_cs: Option<&ColorSpaceInfo>,
     resources: Option<&Dictionary>,
 ) -> Result<bool, ExtractError> {
-    let (_, _, px) = gray8_with_cs(doc, stream, resolved_cs, resources)?;
-    Ok(is_grayscale_line_art_pixels(&px))
+    let (w, _, px) = gray8_with_cs(doc, stream, resolved_cs, resources)?;
+    Ok(is_grayscale_line_art_pixels(&px, w as usize))
 }
 
 #[cfg(test)]
@@ -457,11 +588,11 @@ mod tests {
     #[test]
     fn distinguishes_grayscale_line_art_from_continuous_photos() {
         let line_art: Vec<u8> = (0..10_000).map(|i| match i % 10 { 0 | 1 => 0, 2 | 3 => 140, _ => 255 }).collect();
-        assert!(is_grayscale_line_art_pixels(&line_art));
-        assert!(is_grayscale_line_art_pixels(&[0u8; 64]));
+        assert!(is_grayscale_line_art_pixels(&line_art, 100));
+        assert!(is_grayscale_line_art_pixels(&[0u8; 64], 8));
 
         let no_black: Vec<u8> = (12..=240u8).cycle().take(4096).collect();
-        assert!(!is_grayscale_line_art_pixels(&no_black));
+        assert!(!is_grayscale_line_art_pixels(&no_black, 64));
 
         // Continuous-tone gradient with tiny noise in darks (1% in 0..=4, 90% smooth midtones)
         let mut photo: Vec<u8> = Vec::with_capacity(10_000);
@@ -469,6 +600,45 @@ mod tests {
             let v = if i < 50 { (i % 5) as u8 } else { 20 + (i % 200) as u8 };
             photo.push(v);
         }
-        assert!(!is_grayscale_line_art_pixels(&photo));
+        assert!(!is_grayscale_line_art_pixels(&photo, 100));
+    }
+
+    #[test]
+    fn shadows_shading_into_black_are_not_line_art() {
+        // 400×400: the top half is crisp line art (mostly paper and black, so the midtone rule
+        // lets it through), the bottom half paper
+        let w = 400;
+        let mut page = vec![255u8; w * 400];
+        for y in 0..200 {
+            for x in 0..w {
+                if (x / 3 + y / 7) % 4 == 0 {
+                    page[y * w + x] = 0;
+                }
+            }
+        }
+        // an airbrushed shadow 160×60 px fading from black to 30 over the paper
+        let mut shadow = page.clone();
+        for y in 220..280 {
+            for x in 100..260 {
+                shadow[y * w + x] = ((x - 100) * 30 / 160) as u8;
+            }
+        }
+        assert!(!is_grayscale_line_art_pixels(&shadow, w), "a shadow fading into black is not line art");
+        // soft (anti-aliased) line edges: a 3-px ramp 0 → 255 beside every black run
+        let mut soft = page.clone();
+        for y in 0..200 {
+            for x in 1..w - 3 {
+                if page[y * w + x - 1] == 0 && page[y * w + x] == 255 {
+                    soft[y * w + x] = 12;
+                    soft[y * w + x + 1] = 90;
+                    soft[y * w + x + 2] = 190;
+                }
+            }
+        }
+        assert!(is_grayscale_line_art_pixels(&soft, w), "soft line edges stay line art");
+        // flat manga gray tones beside black stay line art
+        let mut flat = page;
+        flat[250 * w..350 * w].iter_mut().for_each(|v| *v = 140);
+        assert!(is_grayscale_line_art_pixels(&flat, w));
     }
 }

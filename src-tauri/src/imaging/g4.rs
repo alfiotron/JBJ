@@ -282,11 +282,18 @@ fn encode_row(w: &mut BitWriter, t: &Tables, coding: &[u32], reference: &[u32], 
 
 /// Encodes the bitmap as CCITT G4 (K −1), ending with EOFB.
 pub fn encode(bm: &Bitmap) -> Vec<u8> {
-    let mut w = BitWriter { out: Vec::with_capacity(bm.data.len() / 10), acc: 0, n: 0 };
+    encode_within(bm, usize::MAX, None).expect("no limit, no cancel")
+}
+
+/// Like [`encode`], giving up (`None`) as soon as the output passes `limit` bytes (another
+/// encoding is already smaller: halftones and dithered screens code badly in G4) or when
+/// `cancel` is set.
+pub fn encode_within(bm: &Bitmap, limit: usize, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<Vec<u8>> {
+    let mut w = BitWriter { out: Vec::with_capacity((bm.data.len() / 10).min(limit.saturating_add(16))), acc: 0, n: 0 };
     if bm.width == 0 || bm.height == 0 {
         w.put(EOL);
         w.put(EOL);
-        return w.finish();
+        return Some(w.finish());
     }
     let t = tables();
     let width = bm.width;
@@ -297,13 +304,59 @@ pub fn encode(bm: &Bitmap) -> Vec<u8> {
     let mut coding: Vec<u32> = Vec::new();
     let mut buf = RowBuffers::default();
     for y in 0..bm.height as usize {
+        if y % 64 == 0 && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         changes(&bm.data[y * bpr..(y + 1) * bpr], width, &mut coding);
         encode_row(&mut w, t, &coding, &reference, width, &mut buf);
         std::mem::swap(&mut reference, &mut coding);
+        if w.out.len() > limit {
+            return None;
+        }
     }
     w.put(EOL);
     w.put(EOL);
-    w.finish()
+    let out = w.finish();
+    (out.len() <= limit).then_some(out)
+}
+
+/// Decodes `data` with the `fax` crate (independent of this encoder) and checks that it gives
+/// back exactly the pixels of `bm` (bit 0 = black, as written): every row, nothing more.
+pub fn decodes_to(data: &[u8], bm: &Bitmap) -> bool {
+    let (w, h) = (bm.width, bm.height);
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let bpr = Bitmap::bytes_per_row(w);
+    let mut row = vec![0u8; bpr];
+    let mut y = 0usize;
+    let mut ok = true;
+    let done = fax::decoder::decode_g4(data.iter().copied(), w, Some(h), |transitions| {
+        if !ok || y >= h as usize {
+            ok = false;
+            return;
+        }
+        // decoded row in the same packing: white = 1, black = 0
+        row.fill(0xFF);
+        for (x, c) in fax::decoder::pels(transitions, w).enumerate() {
+            if c == fax::Color::Black {
+                row[x >> 3] &= !(0x80u8 >> (x & 7));
+            }
+        }
+        let src = &bm.data[y * bpr..(y + 1) * bpr];
+        // padding bits after the last column are not image data
+        let full = (w as usize) / 8;
+        if row[..full] != src[..full] {
+            ok = false;
+        } else if w % 8 != 0 {
+            let mask = 0xFFu8 << (8 - w % 8);
+            if (row[full] & mask) != (src[full] & mask) {
+                ok = false;
+            }
+        }
+        y += 1;
+    });
+    done.is_some() && ok && y == h as usize
 }
 
 #[cfg(test)]
@@ -409,5 +462,58 @@ mod tests {
         }
         let zero = encode(&Bitmap::blank(0, 0, 1));
         assert_eq!(zero, vec![0x00, 0x10, 0x01]);
+    }
+
+    /// A slanted line and a block, odd width (padding bits in the last byte).
+    fn sample(w: u32, h: u32) -> Bitmap {
+        let mut bm = Bitmap::blank(w, h, 1);
+        for y in 0..h {
+            bm.set_black((y * 3) % w, y, true);
+            if y > h / 3 && y < h / 2 {
+                for x in w / 4..w / 2 {
+                    bm.set_black(x, y, true);
+                }
+            }
+        }
+        bm
+    }
+
+    #[test]
+    fn decodes_to_accepts_own_output_and_ignores_padding_bits() {
+        let mut bm = sample(101, 60);
+        let enc = encode(&bm);
+        assert!(decodes_to(&enc, &bm));
+        // garbage in the padding bits of each row is not image data
+        let bpr = Bitmap::bytes_per_row(bm.width);
+        for y in 0..bm.height as usize {
+            bm.data[y * bpr + bpr - 1] ^= 0x07;
+        }
+        assert!(decodes_to(&enc, &bm));
+    }
+
+    #[test]
+    fn decodes_to_rejects_wrong_pixels_corrupt_or_short_data() {
+        let bm = sample(101, 60);
+        let enc = encode(&bm);
+        let mut other = bm.clone();
+        other.set_black(50, 30, !other.is_black(50, 30));
+        assert!(!decodes_to(&enc, &other), "one pixel differs");
+        let mut corrupt = enc.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xA5;
+        assert!(!decodes_to(&corrupt, &bm), "corrupt stream");
+        assert!(!decodes_to(&enc[..enc.len() / 3], &bm), "truncated stream");
+        let taller = sample(101, 61);
+        assert!(!decodes_to(&enc, &taller), "fewer rows than the image");
+    }
+
+    #[test]
+    fn encode_within_stops_over_the_limit_and_on_cancel() {
+        let bm = sample(101, 300);
+        let full = encode(&bm);
+        assert_eq!(encode_within(&bm, full.len(), None), Some(full.clone()));
+        assert_eq!(encode_within(&bm, full.len() - 1, None), None);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(encode_within(&bm, usize::MAX, Some(&cancel)), None);
     }
 }

@@ -332,7 +332,7 @@ fn resize_copydot(src: &Bitmap, dw: usize, dh: usize, p: &Params, cancel: &Atomi
     for row in ink.chunks_mut(stride) {
         row[stride - 1] &= pad;
     }
-    let white = super::copydot::resample(&ink, sw, sh, sx, sy, dw, dh).ok()?;
+    let white = super::copydot::resample_edge_filled(&ink, sw, sh, sx, sy, dw, dh).ok()?;
     let photometric = if src.photometric == 0 { 0 } else { 1 };
     // output 1 = white: BlackIsZero as it is, WhiteIsZero inverted
     let ostride = dw.div_ceil(8);

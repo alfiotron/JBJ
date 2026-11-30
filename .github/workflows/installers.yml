@@ -40,7 +40,63 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml
-      - run: npm run tauri build -- --ci --bundles ${{ matrix.bundles }}
+      # Signing turns itself on when the repository has the secrets (see AGENTS.md › Signing);
+      # without them macOS stays ad-hoc signed and Windows unsigned, as before.
+      - name: Signing credentials (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            # Tauri imports the certificate into a temporary keychain and signs with the identity
+            {
+              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+              echo "JBJ_SIGNED=1"
+            } >> "$GITHUB_ENV"
+            if [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_KEY_P8" ]; then
+              # notarization with an App Store Connect API key
+              key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+              printf '%s' "$APPLE_API_KEY_P8" > "$key"
+              {
+                echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+                echo "APPLE_API_KEY=$APPLE_API_KEY"
+                echo "APPLE_API_KEY_PATH=$key"
+                echo "JBJ_NOTARIZED=1"
+              } >> "$GITHUB_ENV"
+            fi
+          else
+            echo "No Apple signing secrets: ad-hoc signature (Gatekeeper will warn on other Macs)."
+          fi
+      - name: Signing credentials (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ($env:WINDOWS_CERTIFICATE) {
+            $pfx = Join-Path $env:RUNNER_TEMP "jbj-signing.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $pass = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pass
+            Remove-Item $pfx
+            $conf = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = "http://timestamp.digicert.com" } } } | ConvertTo-Json -Depth 4
+            $confPath = Join-Path $env:RUNNER_TEMP "signing.json"
+            Set-Content -Path $confPath -Value $conf
+            "TAURI_SIGNING_CONFIG=--config $confPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "JBJ_SIGNED=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            "No Windows signing secrets: installers unsigned (SmartScreen will warn)."
+          }
+      - run: npm run tauri build -- --ci --bundles ${{ matrix.bundles }} ${{ env.TAURI_SIGNING_CONFIG }}
       - name: Collect and check every expected installer
         shell: bash
         run: |
@@ -54,6 +110,26 @@ jobs:
               cp src-tauri/target/release/bundle/deb/*.deb installers/
               cp src-tauri/target/release/bundle/appimage/*.AppImage installers/ ;;
           esac
+      - name: Check the signature (macOS)
+        if: runner.os == 'macOS' && env.JBJ_SIGNED == '1'
+        shell: bash
+        run: |
+          app=$(ls -d src-tauri/target/release/bundle/macos/*.app | head -1)
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "not signed with a Developer ID"; exit 1; }
+          if [ "$JBJ_NOTARIZED" = "1" ]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose "$app"
+          fi
+      - name: Check the signatures (Windows)
+        if: runner.os == 'Windows' && env.JBJ_SIGNED == '1'
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem installers -Include *.msi, *.exe -Recurse) {
+            $sig = Get-AuthenticodeSignature $f.FullName
+            if ($sig.Status -ne 'Valid') { Write-Error "$($f.Name): $($sig.Status)"; exit 1 }
+            "$($f.Name): signed by $($sig.SignerCertificate.Subject)"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: JBJ-${{ matrix.artifact }}

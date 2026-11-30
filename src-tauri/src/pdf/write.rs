@@ -40,15 +40,17 @@ fn flate_level(data: &[u8], level: flate2::Compression) -> Vec<u8> {
     e.finish().expect("in-memory zlib")
 }
 
-/// CCITT Group 4 of the samples (BlackIs1 false: a 0 sample is coded "black").
-fn ccitt_g4(bm: &Bitmap) -> Vec<u8> {
-    crate::imaging::g4::encode(bm)
-}
-
 /// The resized samples as a new image XObject that keeps the original's color space,
 /// /Decode, /ImageMask, /Intent… Compression: the smaller of CCITT G4 and Flate
 /// (the Java tool used G4, or Flate after blue-noise lightening).
 pub fn bitmap_xobject(original: &Dictionary, bm: &Bitmap) -> Stream {
+    bitmap_xobject_checked(original, bm, None).0
+}
+
+/// [`bitmap_xobject`] whose G4 attempt stops when `cancel` is set (Flate is kept; the job
+/// notices the cancel right after). The flag is true when a G4 encoding failed its round trip
+/// and Flate was used instead (worth a line in the log: it means an encoder bug).
+pub fn bitmap_xobject_checked(original: &Dictionary, bm: &Bitmap, cancel: Option<&std::sync::atomic::AtomicBool>) -> (Stream, bool) {
     let mut d = Dictionary::new();
     for (k, v) in original.iter() {
         if !matches!(k.as_slice(), b"Length" | b"Filter" | b"DecodeParms" | b"DP" | b"F" | b"Width" | b"Height" | b"BitsPerComponent" | b"SMask" | b"Metadata") {
@@ -62,17 +64,24 @@ pub fn bitmap_xobject(original: &Dictionary, bm: &Bitmap) -> Stream {
     if !matches!(original.get(b"ImageMask").ok().and_then(|o| o.as_bool().ok()), Some(true)) {
         d.set("BitsPerComponent", 1);
     }
-    let g4 = ccitt_g4(bm);
     let fl = flate(&bm.data);
-    let data = if g4.len() <= fl.len() {
-        d.set("Filter", "CCITTFaxDecode");
-        d.set("DecodeParms", dictionary! { "K" => -1, "Columns" => bm.width as i64, "Rows" => bm.height as i64 });
-        g4
-    } else {
-        d.set("Filter", "FlateDecode");
-        fl
+    // G4 only when smaller than Flate (it stops as soon as it is not) and only when an
+    // independent decoder gives back exactly these pixels: an encoder slip falls back to
+    // Flate instead of reaching the press
+    let g4 = crate::imaging::g4::encode_within(bm, fl.len(), cancel);
+    let g4_ok = g4.as_ref().map(|g| crate::imaging::g4::decodes_to(g, bm));
+    let data = match (g4, g4_ok) {
+        (Some(g4), Some(true)) => {
+            d.set("Filter", "CCITTFaxDecode");
+            d.set("DecodeParms", dictionary! { "K" => -1, "Columns" => bm.width as i64, "Rows" => bm.height as i64 });
+            g4
+        }
+        _ => {
+            d.set("Filter", "FlateDecode");
+            fl
+        }
     };
-    Stream::new(d, data).with_compression(false)
+    (Stream::new(d, data).with_compression(false), g4_ok == Some(false))
 }
 
 /// A stencil mask (painted with the current fill) from a logical black/white image.

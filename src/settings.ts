@@ -14,6 +14,8 @@ import {
   MAX_DPI,
   MIN_DPI,
   onSettingsChanged,
+  isJobRunning,
+  onJobRunning,
   resetSettings,
   saveSettings,
   type Printer,
@@ -249,9 +251,9 @@ document.querySelectorAll<HTMLElement>(".pane-btn").forEach((b) => b.addEventLis
 
 bindFields(document, (patch, el) => {
   if (!Object.keys(patch).length) return fillField(el, settings); // invalid number: show the saved one
-  void saveSettings(patch).then((saved) => fillField(el, saved)).catch(() => {
+  void saveSettings(patch).then((saved) => fillField(el, saved)).catch((e) => {
     fillFields(document, settings);
-    showError(t("err.save"));
+    showError(t(String(e) === "jobRunning" ? "err.jobRunning" : "err.save"));
   });
 });
 wirePrinters();
@@ -280,6 +282,16 @@ if (inTauri) {
   });
 }
 onSettingsChanged((s) => void apply(s));
+
+/** While a job runs its options are fixed: the panes are locked and say why. */
+function setLocked(on: boolean) {
+  document.body.classList.toggle("locked", on);
+  $("lockedNote").hidden = !on;
+  document.querySelectorAll<HTMLElement>("section.pane").forEach((p) => (p.inert = on));
+  $<HTMLButtonElement>("resetBtn").disabled = on;
+}
+onJobRunning(setLocked);
+void isJobRunning().then(setLocked);
 
 const fromUrl = new URLSearchParams(location.search).get("pane");
 const remembered = localStorage.getItem(LAST_PANE_KEY);

@@ -1,6 +1,6 @@
 [package]
 name = "jbj"
-version = "0.2.25"
+version = "0.2.37"
 description = "JBJ — PDF bitmap resampler"
 edition = "2021"
 rust-version = "1.92"

@@ -136,6 +136,16 @@ export async function effectiveLanguage(s: Settings): Promise<Lang> {
 }
 
 /** Called whenever any window saves settings (also the menu's printer choice). */
+/** Whether a job is running: while it runs, the processing options cannot change. */
+export async function isJobRunning(): Promise<boolean> {
+  return inTauri ? invoke<boolean>("is_job_running") : false;
+}
+
+/** Follows the start and end of jobs (any window). */
+export function onJobRunning(cb: (running: boolean) => void): void {
+  if (inTauri) void listen<boolean>("job-running", ({ payload }) => cb(payload));
+}
+
 export function onSettingsChanged(cb: (s: Settings) => void): void {
   if (inTauri) void listen<Settings>("settings-changed", ({ payload }) => cb(payload));
   else previewListeners.add(cb);

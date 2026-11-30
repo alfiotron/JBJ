@@ -203,48 +203,191 @@ pub fn safe_for_device_gray(cs: Option<&ColorSpaceInfo>, bitmap: bool) -> bool {
     }
 }
 
-/// Returns the `/Gamma` exponent (ISO 32000-1 Table 64, default `1.0`) if `obj` resolves to `/CalGray`.
-pub fn calgray_gamma(doc: &Document, obj: &Object, resources: Option<&Dictionary>) -> Option<f64> {
-    let resolved = resolve_object(doc, obj, resources);
-    if resolved.as_name().ok() == Some(b"CalGray") {
-        return Some(1.0);
-    }
-    let arr = resolved.as_array().ok()?;
-    let family = arr.first().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok())?;
-    if family != b"CalGray" {
-        return None;
-    }
-    let gamma = arr
-        .get(1)
-        .map(|o| deref(doc, o))
-        .and_then(|o| o.as_dict().ok())
-        .and_then(|d| d.get(b"Gamma").ok())
-        .map(|o| deref(doc, o))
-        .and_then(|o| match o {
-            Object::Integer(i) => Some(*i as f64),
-            Object::Real(r) => Some(*r as f64),
-            _ => None,
-        })
-        .filter(|g| g.is_finite() && *g > 0.0)
-        .unwrap_or(1.0);
-    Some(gamma)
+/// How the samples of a 1-component gray colour space become `DeviceGray`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GrayTone {
+    /// Already `DeviceGray`, or close enough to it (CalGray / ICC curve within the distance of
+    /// gamma 2.2 from sRGB): relabelling keeps the tones.
+    Device,
+    /// A calibrated gray (CalGray `/Gamma`, ICC gray `kTRC`): sample → `DeviceGray` sample.
+    Curve(Box<[u8; 256]>),
+    /// An ICC gray profile whose tone curve cannot be read: converting it would change the tones.
+    Unreadable,
 }
 
-/// Remaps 8-bit grayscale samples encoded in `CalGray(gamma)` (`Y = A^gamma`) into sRGB `DeviceGray`.
-pub fn remap_calgray_pixels_to_srgb(pixels: &mut [u8], gamma: f64) {
-    if !gamma.is_finite() || gamma <= 0.0 {
-        return;
+/// The tone curve of a 1-component gray space as `DeviceGray` samples. `DeviceGray` is taken as
+/// sRGB-encoded gray (as for CalGray since the first version): luminance Y of the source sample
+/// (CalGray `Y = A^Gamma`, ISO 32000-1 8.6.5.2; ICC gray `Y = kTRC(A)`, ICC.1 F.2) encoded with
+/// the sRGB curve.
+pub fn gray_tone(doc: &Document, obj: &Object, resources: Option<&Dictionary>) -> GrayTone {
+    let resolved = resolve_object(doc, obj, resources);
+    if resolved.as_name().ok() == Some(b"CalGray") {
+        return curve_or_device(|y| y);
     }
+    let Ok(arr) = resolved.as_array() else { return GrayTone::Device };
+    match arr.first().map(|o| deref(doc, o)).and_then(|o| o.as_name().ok()) {
+        Some(b"CalGray") => {
+            let gamma = arr
+                .get(1)
+                .map(|o| deref(doc, o))
+                .and_then(|o| o.as_dict().ok())
+                .and_then(|d| d.get(b"Gamma").ok())
+                .map(|o| deref(doc, o))
+                .and_then(|o| match o {
+                    Object::Integer(i) => Some(*i as f64),
+                    Object::Real(r) => Some(f64::from(*r)),
+                    _ => None,
+                })
+                .filter(|g| g.is_finite() && *g > 0.0)
+                .unwrap_or(1.0);
+            curve_or_device(|x| x.powf(gamma))
+        }
+        Some(b"ICCBased") => {
+            let Some(st) = arr.get(1).map(|o| deref(doc, o)).and_then(|o| o.as_stream().ok()) else { return GrayTone::Unreadable };
+            if st.dict.get(b"N").ok().and_then(|n| n.as_i64().ok()) != Some(1) {
+                return GrayTone::Unreadable;
+            }
+            let bytes = if st.dict.has(b"Filter") { st.decompressed_content().ok() } else { Some(st.content.clone()) };
+            match bytes.as_deref().and_then(icc_gray_trc) {
+                Some(trc) => curve_or_device(|x| trc.eval(x)),
+                None => GrayTone::Unreadable,
+            }
+        }
+        _ => GrayTone::Device,
+    }
+}
+
+fn srgb_encode(y: f64) -> f64 {
+    if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn srgb_lut(y_of: impl Fn(f64) -> f64) -> [u8; 256] {
     let mut lut = [0u8; 256];
-    lut[255] = 255;
-    for (i, slot) in lut.iter_mut().enumerate().take(255).skip(1) {
-        let y = (i as f64 / 255.0).powf(gamma);
-        let s = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
-        *slot = (s * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let y = y_of(i as f64 / 255.0).clamp(0.0, 1.0);
+        *slot = (srgb_encode(y) * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
     }
+    lut
+}
+
+fn lut_distance(lut: &[u8; 256]) -> u8 {
+    lut.iter().enumerate().map(|(i, &v)| v.abs_diff(i as u8)).max().unwrap_or(0)
+}
+
+/// A curve no farther from `DeviceGray` than gamma 2.2 is (relabelled since the first version)
+/// keeps the original samples.
+fn curve_or_device(y_of: impl Fn(f64) -> f64) -> GrayTone {
+    let lut = srgb_lut(y_of);
+    if lut_distance(&lut) <= lut_distance(&srgb_lut(|x| x.powf(2.2))) {
+        GrayTone::Device
+    } else {
+        GrayTone::Curve(Box::new(lut))
+    }
+}
+
+/// Applies a [`GrayTone::Curve`] to 8-bit gray samples.
+pub fn remap_gray(pixels: &mut [u8], lut: &[u8; 256]) {
     for p in pixels {
         *p = lut[*p as usize];
     }
+}
+
+/// The gray tone reproduction curve of an ICC profile (`kTRC`, type `curv` or `para`).
+enum Trc {
+    Table(Vec<f64>),
+    Gamma(f64),
+    Para(u16, [f64; 7]),
+}
+
+impl Trc {
+    fn eval(&self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Trc::Gamma(g) => x.powf(*g),
+            Trc::Table(t) => {
+                let pos = x * (t.len() - 1) as f64;
+                let i = (pos.floor() as usize).min(t.len() - 2);
+                t[i] + (t[i + 1] - t[i]) * (pos - i as f64)
+            }
+            Trc::Para(kind, p) => {
+                let [g, a, b, c, d, e, f] = *p;
+                let pow = |v: f64| if v > 0.0 { v.powf(g) } else { 0.0 };
+                match kind {
+                    0 => x.powf(g),
+                    1 => if x >= -b / a { pow(a * x + b) } else { 0.0 },
+                    2 => if x >= -b / a { pow(a * x + b) + c } else { c },
+                    3 => if x >= d { pow(a * x + b) } else { c * x },
+                    _ => if x >= d { pow(a * x + b) + e } else { c * x + f },
+                }
+            }
+        }
+    }
+}
+
+/// Reads the `kTRC` tag of an ICC gray profile (ICC.1:2010 §9.2.30, `curv` §10.6, `para` §10.18).
+/// None when the profile is not a valid gray profile (signature `acsp`, version 2–4), the tag
+/// is missing or damaged, or the curve is not an increasing map of 0…1 into 0…1: a colour
+/// engine would not use it either, and the RIP would fall back to another gray.
+fn icc_gray_trc(p: &[u8]) -> Option<Trc> {
+    let u16_at = |o: usize| p.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| p.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let s15_at = |o: usize| u32_at(o).map(|v| f64::from(v as i32) / 65536.0);
+    // a profile a colour engine accepts: signature, major version 2–4, gray data
+    if p.len() < 132 || p.get(36..40)? != b"acsp" || !(2..=4).contains(&p[8]) || p.get(16..20)? != b"GRAY" {
+        return None;
+    }
+    let count = u32_at(128)? as usize;
+    let tag = (0..count.min(1024)).find_map(|i| {
+        let e = 132 + 12 * i;
+        (p.get(e..e + 4)? == b"kTRC").then(|| Some((u32_at(e + 4)? as usize, u32_at(e + 8)? as usize)))?
+    })?;
+    let (off, size) = tag;
+    let end = off.checked_add(size)?;
+    if end > p.len() || size < 12 {
+        return None;
+    }
+    let trc = match p.get(off..off + 4)? {
+        b"curv" => {
+            let n = u32_at(off + 8)? as usize;
+            if n > 65_536 || off + 12 + 2 * n > end {
+                return None;
+            }
+            match n {
+                0 => Trc::Gamma(1.0),
+                1 => Trc::Gamma(f64::from(u16_at(off + 12)?) / 256.0),
+                _ => Trc::Table((0..n).map(|i| u16_at(off + 12 + 2 * i).map(|v| f64::from(v) / 65535.0)).collect::<Option<Vec<_>>>()?),
+            }
+        }
+        b"para" => {
+            let kind = u16_at(off + 8)?;
+            let needed = match kind {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            if off + 12 + 4 * needed > end {
+                return None;
+            }
+            let mut v = [0.0; 7];
+            for (i, slot) in v.iter_mut().enumerate().take(needed) {
+                *slot = s15_at(off + 12 + 4 * i)?;
+            }
+            if kind >= 1 && v[1] == 0.0 {
+                return None;
+            }
+            Trc::Para(kind, v)
+        }
+        _ => return None,
+    };
+    // a usable gray curve: finite, inside 0…1, never decreasing, black darker than white
+    let ys: Vec<f64> = (0..=255).map(|i| trc.eval(f64::from(i) / 255.0)).collect();
+    let sane = ys.iter().all(|y| y.is_finite() && (-1e-6..=1.0 + 1e-6).contains(y))
+        && ys.windows(2).all(|w| w[1] >= w[0] - 1e-9)
+        && ys[255] - ys[0] > 0.5;
+    sane.then_some(trc)
 }
 
 #[cfg(test)]
@@ -359,29 +502,101 @@ mod tests {
         assert!(!safe_for_device_gray(Some(&spot_cs), true));
     }
 
+    fn lut(t: &GrayTone) -> &[u8; 256] {
+        match t {
+            GrayTone::Curve(l) => l,
+            other => panic!("expected a curve, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn calgray_gamma_reads_and_remaps_to_srgb() {
+    fn calgray_tone_curves() {
         let doc = Document::with_version("1.5");
-        let g_default = Object::Array(vec![
-            Object::Name(b"CalGray".to_vec()),
-            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
-        ]);
-        let g_22 = Object::Array(vec![
-            Object::Name(b"CalGray".to_vec()),
-            dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()], "Gamma" => 2.2f32 }.into(),
-        ]);
-        assert_eq!(calgray_gamma(&doc, &g_default, None), Some(1.0));
-        assert!((calgray_gamma(&doc, &g_22, None).unwrap() - 2.2).abs() < 1e-6);
-        assert_eq!(calgray_gamma(&doc, &Object::Name(b"DeviceGray".to_vec()), None), None);
+        let cal = |gamma: Option<f32>| {
+            let mut d = dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] };
+            if let Some(g) = gamma {
+                d.set("Gamma", g);
+            }
+            Object::Array(vec![Object::Name(b"CalGray".to_vec()), d.into()])
+        };
+        // linear (default gamma 1): 160 → about 208 in sRGB
+        let l = lut(&gray_tone(&doc, &cal(None), None)).to_owned();
+        assert_eq!((l[0], l[255]), (0, 255));
+        assert!((204..=212).contains(&l[160]), "linear 160 -> sRGB ~208, got {}", l[160]);
+        // gamma 2.2 is relabelled, as DeviceGray is
+        assert_eq!(gray_tone(&doc, &cal(Some(2.2)), None), GrayTone::Device);
+        assert_eq!(gray_tone(&doc, &Object::Name(b"DeviceGray".to_vec()), None), GrayTone::Device);
+        let mut px = vec![0u8, 160, 255];
+        remap_gray(&mut px, &l);
+        assert_eq!((px[0], px[2]), (0, 255));
+    }
 
-        let mut linear = vec![0u8, 160, 255];
-        remap_calgray_pixels_to_srgb(&mut linear, 1.0);
-        assert_eq!((linear[0], linear[2]), (0, 255));
-        assert!((204..=212).contains(&linear[1]), "linear 160 -> sRGB ~208, got {}", linear[1]);
+    /// A minimal ICC gray profile: header, one `kTRC` tag.
+    pub(crate) fn icc_gray(trc: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 132];
+        p[8..12].copy_from_slice(&0x0420_0000u32.to_be_bytes());
+        p[12..16].copy_from_slice(b"mntr");
+        p[16..20].copy_from_slice(b"GRAY");
+        p[20..24].copy_from_slice(b"XYZ ");
+        p[36..40].copy_from_slice(b"acsp");
+        p[128..132].copy_from_slice(&1u32.to_be_bytes());
+        let off = 132 + 12;
+        p.extend_from_slice(b"kTRC");
+        p.extend_from_slice(&(off as u32).to_be_bytes());
+        p.extend_from_slice(&(trc.len() as u32).to_be_bytes());
+        p.extend_from_slice(trc);
+        let n = p.len() as u32;
+        p[0..4].copy_from_slice(&n.to_be_bytes());
+        p
+    }
 
-        let mut already_22 = vec![0u8, 160, 255];
-        remap_calgray_pixels_to_srgb(&mut already_22, 2.2);
-        assert_eq!((already_22[0], already_22[2]), (0, 255));
-        assert!(already_22[1].abs_diff(160) <= 5, "gamma 2.2 stays ~160, got {}", already_22[1]);
+    pub(crate) fn curv(values: &[u16]) -> Vec<u8> {
+        let mut t = b"curv\0\0\0\0".to_vec();
+        t.extend_from_slice(&(values.len() as u32).to_be_bytes());
+        for v in values {
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+        t
+    }
+
+    fn icc_space(doc: &mut Document, profile: Vec<u8>, n: i64) -> Object {
+        let id = doc.add_object(lopdf::Stream::new(dictionary! { "N" => n }, profile));
+        Object::Array(vec![Object::Name(b"ICCBased".to_vec()), id.into()])
+    }
+
+    #[test]
+    fn icc_gray_tone_curves() {
+        let mut doc = Document::with_version("1.5");
+        // "dot gain": a table that darkens the midtones (sample 128 → Y ≈ 0.10)
+        let table: Vec<u16> = (0..=255u32).map(|i| ((f64::from(i) / 255.0).powf(3.3) * 65535.0).round() as u16).collect();
+        let dot_gain = icc_space(&mut doc, icc_gray(&curv(&table)), 1);
+        let l = lut(&gray_tone(&doc, &dot_gain, None)).to_owned();
+        assert_eq!((l[0], l[255]), (0, 255));
+        assert!(l[128] < 100, "a darker curve must darken the DeviceGray midtones, got {}", l[128]);
+        // gamma as one entry (u8Fixed8): 2.2 relabelled, 1.0 remapped
+        let g22 = icc_space(&mut doc, icc_gray(&curv(&[(2.2f64 * 256.0).round() as u16])), 1);
+        assert_eq!(gray_tone(&doc, &g22, None), GrayTone::Device);
+        let g10 = icc_space(&mut doc, icc_gray(&curv(&[256])), 1);
+        assert!(matches!(gray_tone(&doc, &g10, None), GrayTone::Curve(_)));
+        // parametric type 0, gamma 1.8 (s15Fixed16)
+        let mut para = b"para\0\0\0\0\0\0\0\0".to_vec();
+        para.extend_from_slice(&((1.8f64 * 65536.0) as i32).to_be_bytes());
+        let p18 = icc_space(&mut doc, icc_gray(&para), 1);
+        assert!(matches!(gray_tone(&doc, &p18, None), GrayTone::Curve(_)));
+        // unreadable: no kTRC, an RGB profile, damaged, decreasing curve, N ≠ 1
+        let mut no_trc = icc_gray(&curv(&[256]));
+        no_trc[132..136].copy_from_slice(b"wtpt");
+        let bad = [
+            icc_space(&mut doc, no_trc, 1),
+            icc_space(&mut doc, { let mut p = icc_gray(&curv(&[256])); p[16..20].copy_from_slice(b"RGB "); p }, 1),
+            icc_space(&mut doc, icc_gray(&curv(&[256]))[..140].to_vec(), 1),
+            icc_space(&mut doc, icc_gray(&curv(&[65535, 0])), 1),
+            icc_space(&mut doc, icc_gray(&curv(&[256])), 3),
+            icc_space(&mut doc, { let mut p = icc_gray(&curv(&[256])); p[8] = 0; p }, 1),
+            icc_space(&mut doc, { let mut p = icc_gray(&curv(&[256])); p[36..40].copy_from_slice(b"xxxx"); p }, 1),
+        ];
+        for b in &bad {
+            assert_eq!(gray_tone(&doc, b, None), GrayTone::Unreadable, "{b:?}");
+        }
     }
 }

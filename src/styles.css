@@ -228,3 +228,8 @@ tbody tr:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%
   .phases .now svg { animation: none; }
   * { transition: none !important; }
 }
+
+/* options locked while a job runs */
+aside .side.locked { opacity: .55; }
+.s-locked { margin: 8px 2px 0; font-size: 12px; color: var(--ink2); }
+body.settings.locked section.pane { opacity: .55; }

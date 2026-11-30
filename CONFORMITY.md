@@ -1,107 +1,122 @@
-# Piano di Implementazione — Verifica di Conformità Prestampa in JBJ
+# Controlli di sicurezza dell’uscita — come funzionano oggi
 
-## Obiettivo
+Documento di riferimento tecnico (versione 0.2.37). Descrive i controlli che JBJ esegue prima di consegnare il PDF elaborato: quelli **sempre attivi** e la **Verifica di conformità** opzionale. Per l’operatore la spiegazione è in `GUIDA_UTENTE.md`; la storia delle decisioni è in `PORTING.md`.
 
-Aggiungere direttamente dentro l'app desktop **JBJ** una funzione opzionale di **Verifica di conformità** (`conformanceCheck`, **disattivata di default**), attivabile dalla nuova sezione **Conformità** nella barra laterale principale (e specchiata in _Impostazioni › Avanzate_).
+Regola generale: **fail-fast**. Se un controllo non passa, JBJ non scrive nessun PDF (il file temporaneo viene cancellato) e indica la pagina e il motivo; i dettagli vanno in `jbj.log`. Le uniche eccezioni sono le pagine che JBJ lascia **intatte al byte** di proposito (vedi sotto): non bloccano il libro, vengono segnalate e i controlli verificano che restino identiche.
 
-Quando l'interruttore è attivo, prima di scrivere e rinominare il file PDF definitivo su disco, JBJ verifica in memoria tutte le pagine modificate usando **`hayro`**, un interprete e rasterizzatore PDF in puro Rust (`#![forbid(unsafe_code)]`, multipiattaforma macOS/Windows/Linux, completamente indipendente da `lopdf` e dal codice di scansione/riscrittura di JBJ), eseguendo **due controlli distinti**:
-
-1. **Controllo 1 — PDF e livelli sovrapposti (testi, balloon, filetti, scontorni)**: nessun elemento sopra o attorno alla bitmap (dialoghi, balloon bianchi coprenti, cornici delle vignette, clipping path `W n`, font, immagini a colori) deve risultare spostato, alterato o coperto dalla bitmap reinserita.
-2. **Controllo 2 — Combaciamento immagine originale / reinserita**: ogni bitmap ricampionata e reinserita deve combaciare con l'originale per posizione $(x, y)$, dimensioni, orientamento, specchiatura e polarità tonale.
-
-Se anche una sola pagina non supera uno dei due controlli, JBJ applica la regola **fail-fast**: blocca il processo, **non salva alcun PDF** e mostra all'operatore il numero esatto della pagina e quale dei due controlli ha rilevato il problema (salvando anche le mappe visive di differenza in `*_jbj_debug/` quando **Debug** è attivo).
-
----
-
-## Decisioni chiave per la revisione
-
-> [!IMPORTANT]
-> **Motore di rendering indipendente integrato (`hayro v0.9`)**: l'uso di `hayro` (con feature `embed-fonts` per i 14 font standard PDF oltre ai font incorporati CID/TrueType/CFF/Type3) evita qualsiasi dipendenza esterna sul Mac/PC dell'operatore (niente Ghostscript o librerie C/C++ da installare) e richiede `rust-version = "1.92"` in [Cargo.toml](file:///Users/alberto/jbj/src-tauri/Cargo.toml) (nell'ambiente di sviluppo è già installato `rustc 1.98.1`).
-
----
-
-## Architettura dei due controlli
+## Ordine delle fasi
 
 ```mermaid
 flowchart TD
-    A["Riscrittura pagine e potatura oggetti in memoria"] --> B{"Verifica conformità attiva?"}
-    B -- "No (default)" --> S["Salvataggio atomico .pdf.jbjtmp -> Processed_*.pdf"]
-    B -- "Sì" --> C["Fase: Verifica di conformità (parallela con rayon sulle pagine modificate)"]
-    C --> D["Controllo 1 (PDF / Livelli superiori): 1A. Render hayro senza bitmap -> 0 pixel diversi; 1B. Balloon bianchi e Z-order intatti"]
-    D --> E["Controllo 2 (Immagine reinserita): 2A. Verifica CTM e bordi nello spazio pagina; 2B. Render anti-aliasato hayro -> picco NCC a shift (0,0) e griglia 8x8"]
-    E -- "Tutte le pagine OK" --> S
-    E -- "Errore su pagina X" --> F["BLOCCO FAIL-FAST: Nessun PDF salvato + Errore pagina X (+ TIFF diff se Debug attivo)"]
+    A["Lettura e scansione"] --> B["Ricampionamento immagini (G4 verificato)"]
+    B --> C["Riscrittura pagine, potatura oggetti"]
+    C --> D["Autocontrollo prima del salvataggio"]
+    D --> E{"Verifica di conformità attiva?"}
+    E -- "Sì" --> F["Verifica a blocchi di 8 pagine (hayro)"]
+    E -- "No (predefinito)" --> G
+    F --> G["Scrittura del file temporaneo &lt;uscita&gt;.jbjtmp, fsync"]
+    G --> H["Controllo strutturale: rilettura dal disco"]
+    H --> I["Rinomina al nome definitivo"]
 ```
 
-### Dettaglio tecnico di funzionamento
+## Pagine lasciate intatte al byte
 
-1. **Controllo 1 — Invarianza PDF, testi e balloon (`conformanceOverlay`)**
-    - **Passo 1A — Isolamento livelli non-bitmap (tolleranza: `0` pixel di differenza)**:
-        - Su due copie temporanee in memoria del documento (`orig_no_bmp` e `out_no_bmp`), tutti gli XObject immagine 1-bit toccati dal lavoro (e gli XObject 8-bit separati da _Grigi che sono tratto_ con i relativi residui `_gray`) vengono sostituiti con una **maschera stencil `1×1` completamente trasparente** (`/ImageMask true /Decode [0 1]`, byte `[0x80]`).
-        - In questo modo `hayro` **esegue comunque per intero gli stream di pagina e di Form** (inclusi i blocchi `q <M> cm … /JBJ_Im Do Q` scritti da JBJ, tutti i `q`/`Q`, le risorse `/Font`, `/ColorSpace`, `/ExtGState`, i tracciati vettoriali e i balloon), ma senza disegnare i pixel della bitmap.
-        - Le due pagine vengono renderizzate a `144 dpi` (`PixmapSettings { x_scale: 2.0, y_scale: 2.0, .. }`) e confrontate byte per byte: **qualsiasi differenza > 0 anche su un solo pixel** (una lettera mossa di `0,1 mm`, un font mancante, una `cm` o un colore usciti da `q…Q`) fa fallire immediatamente il Controllo 1.
-    - **Passo 1B — Verifica Z-order, balloon coprenti e maschere di ritaglio (`W n`)**:
-        - Confrontando il render completo della pagina prima (`orig_expected`, ossia l'originale meno le sole strisce fuori taglio rimosse intenzionalmente da `enableRemoveStrips`) e dopo (`out_full`), ogni nucleo interno bianco carta nell'originale (es. finestra `5×5 px` tutta bianca dentro un balloon che copre un retino nero, nei margini tra le vignette o fuori da un tracciato di ritaglio `W n`) deve restare bianco anche nell'output, e i glifi scuri stampati dentro i balloon bianchi devono mantenere la stessa luminanza.
+La scansione lascia una pagina com’è, invece di elaborarla o di fermare il libro, in due casi:
 
-2. **Controllo 2 — Combaciamento immagine originale / reinserita (`conformanceImage`)**
-    - **Passo 2A — Geometria esatta nello spazio pagina**:
-        - Verifica che il rettangolo posizionato di ciascuna immagine sostituita coincida con quello originale entro la tolleranza fisica di arrotondamento al pixel di macchina ($\frac{72}{\min(\text{DPI}_x,\text{DPI}_y)} + \varepsilon$ per immagini assiali; entro `0,6 pt` sul riquadro esterno e centro coincidente per immagini ruotate di angolo arbitrario il cui canvas cresce con `ceil`).
-    - **Passo 2B — Registro visivo tramite `hayro` (`force_image_interpolation: true` a `144–216 dpi`)**:
-        - Con `force_image_interpolation: true`, `hayro` usa `pic-scale` per mediare correttamente ad area i retini ad alta risoluzione in livelli di grigio continui:
-            - **Picco di correlazione a shift zero ($\Delta x = 0, \Delta y = 0$)**: calcoliamo la correlazione incrociata normalizzata a media zero ($\text{NCC}(\delta_x, \delta_y)$) per tutti gli spostamenti $\delta_x, \delta_y \in [-6, +6]\text{ px}$. $\text{NCC}$ è matematicamente invariante al fattore lineare di _Inchiostro K_ (`maskBlackLevel`), diventa negativa se la polarità `/Decode` è invertita, e crolla se l'immagine è ruotata male, specchiata o stirata. Verifichiamo che $\text{NCC}(0,0)$ superi la soglia di fedeltà ($\ge 0.90$, o $\ge 0.82$ con _Retino blue noise_ / forti riduzioni) e che nessun offset $|\delta| \ge 2\text{ px}$ migliori sensibilmente $(0,0)$.
-            - **Coerenza locale su griglia $8 \times 8$**: sul riquadro di ogni immagine confrontiamo la densità d'inchiostro cella per cella tenendo conto dei parametri attivi (`blackCoverage`, `maskBlackLevel`, `blackLift`, `adaptiveDownscale`), intercettando tagli parziali, quadranti scambiati o stiramenti asimmetrici.
+- **Formato 1 bit non supportato** sulla pagina (per esempio JBIG2, 1 bit a più componenti): `ScanResult::untouched_pages`.
+- **Contenuto illeggibile**: sintassi anomala nel flusso dei contenuti, filtro sconosciuto o guasto (anche su un’immagine in linea di cui non si trova la fine), nella pagina o in un modulo / pattern che disegna: `ScanResult::unreadable_pages`. Tutto ciò che le risorse della pagina possono raggiungere (immagini, moduli, pattern, anche ereditati o annidati) viene protetto, perché la parte non letta potrebbe disegnarlo: se è condiviso con una pagina leggibile, quella usa una copia elaborata.
 
----
+Restano invece bloccanti le **immagini danneggiate o troncate**: JBJ non può garantire il risultato di un’immagine che non riesce a leggere.
 
-## Proposed Changes
+## Controlli sempre attivi
 
-### Dipendenze e Configurazione Rust
+### 1. Round trip CCITT G4
+Ogni immagine codificata in G4 (`imaging/g4.rs`) viene decodificata di nuovo con il crate `fax`, indipendente dal codificatore, e confrontata pixel per pixel. Se non coincide, l’immagine viene salvata in Flate e la cosa va nel log. Il G4 si ferma appena supera la dimensione del Flate.
 
-#### [MODIFY] [Cargo.toml](file:///Users/alberto/jbj/src-tauri/Cargo.toml)
+### 2. Autocontrollo prima del salvataggio (`job.rs`, `verify_document_before_save`)
+Sul documento in memoria, dopo la riscrittura:
+- stesso numero di pagine;
+- le pagine intatte hanno lo stesso contenuto decodificato e le stesse voci `/Contents` e `/Resources` (le pagine illeggibili non vengono analizzate, solo confrontate);
+- in tutte le altre pagine, ogni `Do` e ogni pattern usato in un `scn`/`SCN` si risolve in un oggetto esistente, anche dentro moduli e pattern.
 
-- Aggiornare `rust-version = "1.92"` (richiesto da `hayro 0.9`, compatibile con `rustc 1.98.1` installato) e versione pacchetto `0.2.21`.
-- Aggiungere la dipendenza:
-    ```toml
-    hayro = { version = "0.9", features = ["embed-fonts"] }
-    ```
+### 3. Controllo strutturale del file scritto (`pdf/audit.rs`)
+Il file temporaneo viene riletto **dal disco**: con lopdf e con lo stesso scanner che registra ogni disegno di immagine (`scan::DrawRecord`). Poi viene confrontato, disegno per disegno e pagina per pagina, con l’originale. Il confronto usa **soltanto le impostazioni**, non il piano della riscrittura:
+- stesso riquadro nello spazio pagina (tolleranza: un pixel macchina, più ampia per i disegni ruotati);
+- immagini ricampionate esattamente ai DPI della stampante su entrambi gli assi della pagina (stessa regola della scansione: 3 decimali, 0,01 dpi);
+- immagini sparite solo se sono strisce fuori dal formato di taglio e l’opzione è attiva;
+- campioni uguali, salvo quando un’impostazione li riscrive: ricampionamento, retino, separazione dei grigi, DeviceGray su grigi CalGray / ICC a 1 canale;
+- stesso spazio colore (DeviceGray solo se richiesto, mai sulle tinte piatte); tavolozze Indexed cambiate solo sul nero puro;
+- stessa polarità del nero per immagini a 1 campione e maschere;
+- colori di riempimento delle maschere invariati (il nero solo al valore K o in DeviceGray), sovrastampa invariata;
+- maschere di trasparenza non perse né aggiunte, e della nuova dimensione quando seguono l’immagine;
+- bit per pixel dichiarati coerenti con i campioni;
+- **stesse pagine illeggibili** dell’originale: nessuna pagina diventa illeggibile per colpa della riscrittura.
 
-#### [MODIFY] [settings.rs](file:///Users/alberto/jbj/src-tauri/src/settings.rs)
+Il controllo è rapido (legge la struttura, non i pixel). Se fallisce: errore `structure`, file temporaneo cancellato.
 
-- Aggiungere a `Settings` il campo booleano `conformance_check: bool` (serializzato in JSON come `"conformanceCheck"` tramite `#[serde(rename_all = "camelCase", default)]`), con valore predefinito **`false`** in `Settings::default()` (ripristinato a `false` da `reset()`, preservando retrocompatibilità con tutti i `settings.json` esistenti).
+## Verifica di conformità (opzionale)
 
----
+Impostazione `conformanceCheck`, **disattiva di default**. Quando è disattiva non aggiunge tempo. Quando è attiva, prima del salvataggio ogni pagina modificata viene resa con **hayro** (rasterizzatore PDF in Rust puro, indipendente dal codice che ha scritto le pagine; applica i profili ICC con moxcms) dall’originale e dal documento elaborato, e i rendering vengono confrontati. Sono verificate anche le pagine cambiate solo nel colore del nero (Inchiostro K, DeviceGray) e quelle con rimozioni dentro moduli condivisi. Le pagine intatte non vengono verificate.
 
-### Motore di Verifica Conformità e Pipeline Job
+### Documenti confrontati
+Per ogni pagina servono quattro rendering, cinque con le rimozioni:
 
-#### [MODIFY] [mod.rs](file:///Users/alberto/jbj/src-tauri/src/pdf/mod.rs)
+| Documento | Contenuto |
+|---|---|
+| `orig_nb` / `out_nb` | originale ed elaborato con le bitmap toccate sostituite da una maschera 1×1 trasparente |
+| `orig_exp` | l’originale **atteso**: l’originale con le rimozioni volute applicate (i moduli divisi dal lavoro vengono copiati per quell’uso) |
+| `out` | il documento elaborato |
+| `orig_true` | l’originale com’è, solo sulle pagine con rimozioni (controllo 3) |
 
-- Esportare il nuovo modulo `pub mod conform;`.
+### L’originale senza ricaricarlo
+Quando il lavoro apre il PDF, con la verifica attiva, `OriginalIndex::build` (`pdf/original.rs`) tiene uno **scheletro** dell’originale: tutti gli oggetti, con gli stream svuotati, e la posizione dei byte di ogni stream nel file. La posizione viene da lopdf oppure si ricava dall’offset nella tabella xref, e ogni intervallo viene confrontato byte per byte con ciò che lopdf ha letto. Durante la verifica ogni blocco copia dallo scheletro i suoi oggetti e rilegge dal disco solo i propri stream. Se l’indice non si può costruire (file cifrato, posizioni non verificabili), l’originale viene ricaricato per intero come prima, e il motivo va nel log. Se il file cambia sul disco durante il lavoro, la rilettura fallisce e il lavoro si ferma: non viene mai confrontato con byte diversi da quelli caricati.
 
-#### [NEW] [conform.rs](file:///Users/alberto/jbj/src-tauri/src/pdf/conform.rs)
+### A blocchi di 8 pagine
+Le pagine vengono verificate in blocchi di 8 (`VERIFY_BLOCK_PAGES`). Per ogni blocco `page_subset` copia solo gli oggetti raggiungibili da quelle pagine (le altre restano come segnaposto vuoti: numeri di pagina e di oggetto invariati; del catalogo restano `/Pages` e `/OCProperties`). I documenti del blocco vengono costruiti, resi in parallelo (fino a 4 thread, 2 per pagine molto grandi) e liberati prima del blocco successivo. Il primo errore ferma i blocchi seguenti.
 
-- Nuovo modulo autocontenuto che implementa la verifica indipendente pagina per pagina:
-    ```rust
-    pub enum ConformanceFailureKind {
-        /// Testi, balloon, clipping o grafica non-bitmap spostati/alterati.
-        Overlay,
-        /// Immagine ricampionata fuori registro, ruotata/specchiata male o invertita.
-        Image,
-    }
+### I controlli
+I rendering sono a **144 dpi** (scala ridotta per pagine oltre 40 megapixel).
 
-    pub struct ConformanceFailure {
-        pub page: u32,
-        pub kind: ConformanceFailureKind,
-        pub detail: String,
-        /// Tripletta opzionale (orig, out, diff) per salvataggio diagnostico in Debug.
-        pub debug_images: Option<(GrayDebugImage, GrayDebugImage, GrayDebugImage)>,
-    }
+**1A — Livelli non bitmap.** `orig_nb` e `out_nb` devono essere **identici byte per byte**: testi, balloon, filetti, tracciati di ritaglio, font, immagini a colori.
 
-    pub fn verify_modified_pages(
-        orig_doc: &lopdf::Document,
-        out_doc: &lopdf::Document,
-        plan: &ConformancePlan,
-        settings: &Settings,
-        cancel: &AtomicBool,
-        progress: &(dyn Fn(usize, usize) + Sync),
-    ) -> Result<usize, ConformanceError>;
-    ```
+**1B — Bitmap su carta e su grafica scura** (sui rendering completi):
+- una bitmap non deve scurire la carta bianca dell’originale atteso (balloon coperto, bitmap che esce dal suo ritaglio). I pixel sospetti vengono raggruppati in riquadri e resi di nuovo a **1200 dpi senza interpolazione**: fallisce solo l’inchiostro vero, da **16 pixel macchina** in su, con un margine di 2 pixel macchina per il bordo ricampionato;
+- la grafica scura lontana dalle bitmap non deve cambiare (testo coperto o spostato).
+
+**2A — Posizione e dimensione.** Il centro del nuovo disegno deve coincidere con l’originale entro **0,20 pt**; la dimensione entro un pixel della stampante + 0,15 pt (0,75 pt per i disegni non ortogonali).
+
+**2B — L’immagine nella sua pagina.** I rendering vengono ridotti con media delle aree a circa **72 dpi** sul riquadro della bitmap (64–512 celle sul lato lungo), così retino e ricampionamento si mediano. Poi:
+- **correlazione** (NCC) dell’inchiostro che la bitmap aggiunge alla pagina: almeno **0,95**, oppure **0,85** con impostazioni forti (retino, black lift > 0,05, riduzione oltre 2,5×). Negativa = polarità invertita. Sparita o uniforme quando il contrasto crolla oltre ciò che le impostazioni del nero consentono;
+- **spostamento a celle intere**: se un offset fino a 3 celle correla meglio di 0,02, il disegno è altrove;
+- **inchiostro complessivo** dentro la banda permessa dalle impostazioni (retino, K, DeviceGray, black lift), con tolleranza **0,04**;
+- **zone** 8×8: una zona oltre **0,15**, o due vicine oltre **0,10**, fallisce;
+- **macchie locali**: celle dell’inchiostro **assoluto** della pagina fuori banda di oltre **0,05**, dopo una media 3×3 (`PATCH_SMOOTH` = 1), collegate in una macchia più grande di **2 mm²**;
+- **celle sparite o comparse**: da 16 celle, o dallo 0,5 % delle celle, fallisce;
+- **colore**: una maschera colorata su fondo neutro deve restare colorata (non stampata in nero).
+
+**Controllo 3 — Rimozioni fuori taglio.** Sulle pagine con rimozioni, l’originale com’è e l’originale atteso devono essere uguali dentro il formato di taglio ridotto di **1,5 pt**: 16 pixel che differiscono di oltre 48 livelli falliscono. La regola «80 % fuori dal taglio» non deve portarsi via inchiostro stampato.
+
+**1B inverso — Inchiostro diventato carta** (dopo 2B, così i guasti d’immagine restano classificati come tali): un nero pieno dell’atteso (vicinato 5×5 a luminanza ≤ 100) che diventa carta (≥ 245) viene guardato di nuovo a 1200 dpi. Fallisce da 16 pixel macchina di carta dentro il nero, oltre ai fori che il retino consente (+25 % dell’area piena).
+
+### Taratura
+Le soglie sono tarate su casi reali, non scelte a priori:
+- **Corpus etichettato** (`tests/real_corpus.rs`, 10 libri manga reali, pagine significative più le pagine che avevano dato falsi allarmi): **70/70** esecuzioni legittime passano (stampanti 1200 / 812,8 / 1625,6 dpi, Copydot e Mitchell, retino, K 85 %, DeviceGray, retino 50 %); **128/130** guasti iniettati (inversione, capovolgimento, bianco, spostamenti del contenuto e del disegno, coperture del 10–30 %, disegno mancante) vengono rifiutati. I due che passano sono un limite noto (sotto). Correlazione legittima minima: 0,926 (retino 50 %).
+- **Libri interi**: 10 libri a 1200 dpi e con retino + K 85 % + DeviceGray, tutte le pagine verificate senza falsi allarmi; macchia legittima massima 0,7 mm².
+- La verifica ha trovato **difetti veri** che gli altri controlli non vedevano: maschere bianche bucate dal retino (nero che riaffiora nei balloon) e la striscia bianca di Copydot sul bordo destro.
+
+### Limiti noti
+- Immagine disegnata al **15 % di opacità**: ogni cambiamento resta sotto la tolleranza delle celle (coperture del 10 % e spostamenti di 0,5 mm non visti).
+- Spostamenti del disegno di **0,15 pt** (meno di 0,1 mm) non vengono visti; spostamenti del contenuto di 4 px visti in 5 pagine su 13, coperture del 3 % in 9 su 13.
+- Con un retino a copertura **≤ 25 %** l’1B inverso si spegne da sé (i fori consentiti coprono tutta l’area): un’immagine sparita la vede solo 2B.
+- **Memoria**: la verifica aggiunge al lavoro circa 1 GB su un libro di 218 pagine (HOMUNCULUS 8: 1,7 GB senza verifica, 2,8–3,1 GB con). Lo usano soprattutto il rendering (hayro decodifica ogni bitmap a piena risoluzione: circa 150 MB per thread, fino a 4 thread) e i documenti del blocco; una parte è memoria che l’allocatore non restituisce subito. L’originale non viene più ricaricato.
+- I profili ICC che moxcms rifiuta vengono resi da hayro come il loro `/Alternate` o come DeviceGray; JBJ applica una curva ICC solo a profili di grigio validi (firma `acsp`, versione 2–4).
+
+## Diagnostica
+- `jbj.log`: per ogni lavoro con verifica, la correlazione più bassa, la zona peggiore e la macchia più grande (con intensità media e di picco); in caso di errore, la pagina, il tipo (`conformanceOverlay`, `conformanceImage`, `conformanceRemoval`) e le metriche.
+- Con **Debug**: nella cartella `<uscita>_jbj_debug/`, `Page_<n>_conformita_orig.tif`, `_out.tif` e `_diff.tif` della pagina che non passa.
+
+## Strumenti di prova
+- `tests/conformance.rs`: casi sintetici di ogni controllo, compresa la verifica su tre blocchi.
+- `tests/structural_audit.rs`: il controllo strutturale, regola per regola.
+- `tests/real_corpus.rs` (ignorato di default, `JBJ_CORPUS`): il corpus etichettato e il suo report `target/real_corpus_report.tsv`.
+- `examples/`: `process` (lavoro da riga di comando), `draws`, `dump_page`, `dump_forms`, `stencil_fills`, `gray_stats`, `extract`.

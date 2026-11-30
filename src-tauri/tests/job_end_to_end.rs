@@ -1516,7 +1516,11 @@ fn shared_xobject_in_place_color_change_does_not_alter_other_uses() {
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image",
                 "Width" => 200, "Height" => 200, "BitsPerComponent" => 1,
-                "ColorSpace" => "DeviceRGB",
+                // black / white palette over RGB (1 bit per RGB component would be 3 bits per pixel)
+                "ColorSpace" => vec![
+                    Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceRGB".to_vec()), 1.into(),
+                    Object::String(vec![0, 0, 0, 255, 255, 255], lopdf::StringFormat::Hexadecimal),
+                ],
             },
             vec![0x00u8; row * 200],
         ));
@@ -1551,7 +1555,7 @@ fn shared_xobject_in_place_color_change_does_not_alter_other_uses() {
         assert!(text.contains("/JBJ_Im0_1 Do") && !text.contains("/Im0 Do"), "{text}");
         let xo = out.get_dictionary(page_out).unwrap().get(b"Resources").unwrap().as_dict().unwrap().get(b"XObject").unwrap().as_dict().unwrap();
         let orig = out.dereference(xo.get(b"Im0").expect("/Im0 kept for annotation")).unwrap().1.as_stream().unwrap();
-        assert_eq!(orig.dict.get(b"ColorSpace").unwrap().as_name().unwrap(), b"DeviceRGB");
+        assert_eq!(orig.dict.get(b"ColorSpace").unwrap().as_array().unwrap()[1].as_name().unwrap(), b"DeviceRGB");
         let cloned = out.dereference(xo.get(b"JBJ_Im0_1").expect("cloned DeviceGray image")).unwrap().1.as_stream().unwrap();
         assert_eq!(cloned.dict.get(b"ColorSpace").unwrap().as_name().unwrap(), b"DeviceGray");
     }
@@ -2352,8 +2356,23 @@ fn stencil_in_form_keeps_callers_spot_colour() {
 /// stream, or corrupt/truncated bitmap stream (even if already at printer DPI) stops the entire
 /// job naming the offending page and writes no output PDF.
 #[test]
-fn unreadable_page_or_corrupt_image_stops_job_without_output() {
-    use jbj_lib::pdf::scan::ScanError;
+fn unreadable_page_left_untouched_corrupt_image_stops_job() {
+    // page 2's content (and every stream it reaches) must come out byte for byte as it was
+    let assert_page2_untouched = |input: &PathBuf, output: &PathBuf| {
+        let (a, b) = (Document::load(input).unwrap(), Document::load(output).unwrap());
+        let raw = |d: &Document| -> Vec<Vec<u8>> {
+            let pid = *d.get_pages().get(&2).unwrap();
+            let page = d.get_dictionary(pid).unwrap();
+            let mut out = vec![d.dereference(page.get(b"Contents").unwrap()).unwrap().1.as_stream().unwrap().content.clone()];
+            if let Ok(xo) = page.get(b"Resources").and_then(|r| d.dereference(r)).and_then(|(_, r)| r.as_dict()).and_then(|r| r.get(b"XObject")).and_then(|x| d.dereference(x)).and_then(|(_, x)| x.as_dict()) {
+                for (_, v) in xo.iter() {
+                    out.push(d.dereference(v).unwrap().1.as_stream().unwrap().content.clone());
+                }
+            }
+            out
+        };
+        assert_eq!(raw(&a), raw(&b), "page 2 must stay as it was");
+    };
 
     let build_two_page = |tag: &str, p2_stream: Stream, p2_xo: Dictionary| -> PathBuf {
         let input = tmp(&format!("failfast_{tag}.pdf"));
@@ -2393,11 +2412,11 @@ fn unreadable_page_or_corrupt_image_stops_job_without_output() {
         );
         let output = tmp("Processed_failfast_syntax.pdf");
         let _ = std::fs::remove_file(&output);
-        let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {});
-        assert!(matches!(sc, Err(ScanError::UnreadablePage { page: 2, .. })), "{sc:?}");
-        let res = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
-        assert!(matches!(res, Err(JobError::Failed("unreadablePage", ref d)) if d.starts_with("2:")), "{res:?}");
-        assert!(!output.exists());
+        let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {}).unwrap();
+        assert_eq!(sc.unreadable_pages, vec![2]);
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "page 1 processed, page 2 left: {sum:?}");
+        assert_page2_untouched(&input, &output);
     }
 
     // 2. Corrupt FlateDecode stream in Page 2 /Contents (catches lopdf silent decompression bug).
@@ -2409,11 +2428,11 @@ fn unreadable_page_or_corrupt_image_stops_job_without_output() {
         );
         let output = tmp("Processed_failfast_flate_page.pdf");
         let _ = std::fs::remove_file(&output);
-        let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {});
-        assert!(matches!(sc, Err(ScanError::UnreadablePage { page: 2, .. })), "{sc:?}");
-        let res = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
-        assert!(matches!(res, Err(JobError::Failed("unreadablePage", ref d)) if d.starts_with("2:")), "{res:?}");
-        assert!(!output.exists());
+        let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {}).unwrap();
+        assert_eq!(sc.unreadable_pages, vec![2]);
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "page 1 processed, page 2 left: {sum:?}");
+        assert_page2_untouched(&input, &output);
     }
 
     // 3. Corrupt FlateDecode Form XObject invoked by Page 2.
@@ -2445,9 +2464,25 @@ fn unreadable_page_or_corrupt_image_stops_job_without_output() {
         doc.trailer.set("Root", cat);
         doc.save(&input).unwrap();
 
-        let res = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
-        assert!(matches!(res, Err(JobError::Failed("unreadablePage", ref d)) if d.starts_with("2:")), "{res:?}");
-        assert!(!output.exists());
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "{sum:?}");
+        assert_page2_untouched(&input, &output);
+    }
+
+    // 3b. An inline image with a filter JBJ does not know (its end cannot be found): the page is
+    //     left as it is, with the conformance check on (the page is not verified, not changed).
+    {
+        let input = build_two_page(
+            "inline_filter",
+            Stream::new(Dictionary::new(), b"q 10 0 0 10 50 50 cm BI /W 8 /H 8 /BPC 1 /CS /G /F /JBIG2Decode ID \x01\x02\x03 EI Q".to_vec()),
+            Dictionary::new(),
+        );
+        let output = tmp("Processed_failfast_inline_filter.pdf");
+        let _ = std::fs::remove_file(&output);
+        let s2 = Settings { conformance_check: true, ..s.clone() };
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s2 }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        assert_eq!((sum.unreadable_pages.clone(), sum.resampled, sum.verified_pages), (vec![2], 1, 1), "{sum:?}");
+        assert_page2_untouched(&input, &output);
     }
 
     // 4. Truncated 1-bit bitmap on Page 2: tested both when needing resize (600 dpi) and when already at printer DPI (no work queued).
@@ -2495,14 +2530,18 @@ fn unsupported_1bit_leaves_entire_page_byte_identical_even_with_shared_forms_and
     let mut doc = Document::with_version("1.6");
     let pages = doc.new_object_id();
 
-    // Valid 1-bit DeviceCMYK bitmap: 600 pixels * 4 components = 2400 bits/row = 300 bytes/row.
-    let cmyk_row = 300usize;
+    // Valid 1-bit bitmap over CMYK: Indexed palette paper / K only, 600 pixels = 75 bytes/row.
+    let cmyk_row = 75usize;
     let im0_stream = Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Image",
-            "Width" => 600, "Height" => 600, "BitsPerComponent" => 1, "ColorSpace" => "DeviceCMYK"
+            "Width" => 600, "Height" => 600, "BitsPerComponent" => 1,
+            "ColorSpace" => vec![
+                Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceCMYK".to_vec()), 1.into(),
+                Object::String(vec![0, 0, 0, 0, 0, 0, 0, 255], lopdf::StringFormat::Hexadecimal),
+            ]
         },
-        vec![0x11u8; cmyk_row * 600],
+        vec![0xAAu8; cmyk_row * 600],
     );
     let im0 = doc.add_object(im0_stream.clone());
     let fm0_stream = Stream::new(
@@ -2576,7 +2615,7 @@ fn unsupported_1bit_leaves_entire_page_byte_identical_even_with_shared_forms_and
     assert_eq!(p2_fm0.content, fm0_stream.content);
     let p2_fm0_xo = p2_fm0.dict.get(b"Resources").unwrap().as_dict().unwrap().get(b"XObject").unwrap().as_dict().unwrap();
     let p2_im0 = out.dereference(p2_fm0_xo.get(b"Im0").unwrap()).unwrap().1.as_stream().unwrap();
-    assert_eq!(p2_im0.dict.get(b"ColorSpace").unwrap().as_name().unwrap(), b"DeviceCMYK");
+    assert_eq!(p2_im0.dict.get(b"ColorSpace").unwrap().as_array().unwrap()[1].as_name().unwrap(), b"DeviceCMYK");
     assert_eq!(p2_im0.dict.get(b"Width").unwrap().as_i64().unwrap(), 600);
     assert_eq!(p2_im0.content, im0_stream.content);
 }
@@ -2595,13 +2634,18 @@ fn overprint_skips_device_gray_and_keeps_color_space_with_warning() {
     let pt = px as f64 / 812.8 * 72.0; // exact 812.8 dpi (no resize needed)
     let row_bits = px.div_ceil(8);
 
-    // 1-bit DeviceCMYK black square (packed 4 bits/px => 100 bytes/row): nibbles 0x1 = K only.
+    // 1-bit black square over CMYK: Indexed palette paper / K only (index 1 everywhere).
+    // (1 bit per component in plain DeviceCMYK is 4 bits per pixel: left untouched by JBJ.)
     let im_cmyk = doc.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Image",
-            "Width" => px as i64, "Height" => px as i64, "BitsPerComponent" => 1, "ColorSpace" => "DeviceCMYK"
+            "Width" => px as i64, "Height" => px as i64, "BitsPerComponent" => 1,
+            "ColorSpace" => vec![
+                Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceCMYK".to_vec()), 1.into(),
+                Object::String(vec![0, 0, 0, 0, 0, 0, 0, 255], lopdf::StringFormat::Hexadecimal),
+            ]
         },
-        vec![0x11u8; (px * 4).div_ceil(8) * px],
+        vec![0xFFu8; row_bits * px],
     ));
 
     // Shared Form drawing a 1-bit stencil mask using inherited fill.
@@ -2663,9 +2707,10 @@ fn overprint_skips_device_gray_and_keeps_color_space_with_warning() {
     for (k, v) in p_xo.iter() {
         let st = out.dereference(v).unwrap().1.as_stream().unwrap();
         if st.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image") {
-            match st.dict.get(b"ColorSpace").ok().and_then(|o| o.as_name().ok()) {
-                Some(b"DeviceGray") => dg_im_names.push(String::from_utf8_lossy(k).into_owned()),
-                Some(b"DeviceCMYK") => cmyk_im_names.push(String::from_utf8_lossy(k).into_owned()),
+            let cs = st.dict.get(b"ColorSpace").unwrap();
+            match (cs.as_name().ok(), cs.as_array().ok().and_then(|a| a.get(1)).and_then(|o| o.as_name().ok())) {
+                (Some(b"DeviceGray"), _) => dg_im_names.push(String::from_utf8_lossy(k).into_owned()),
+                (_, Some(b"DeviceCMYK")) => cmyk_im_names.push(String::from_utf8_lossy(k).into_owned()),
                 other => panic!("unexpected ColorSpace {other:?}"),
             }
         }
@@ -2916,19 +2961,25 @@ fn grayscale_skips_continuous_photo_and_applies_blacks_with_overprint() {
         dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 8, "ColorSpace" => calgray.clone() },
         line_px.clone(),
     ));
+    // in overprint: a DeviceGray one is split (line art in K, overprint kept), a calibrated one
+    // is left as it is (line art in DeviceCMYK over a CIE residue would be two renderings)
     let line_op = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" },
+        line_px.clone(),
+    ));
+    let line_op_cal = doc.add_object(Stream::new(
         dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 8, "ColorSpace" => calgray },
         line_px,
     ));
     let c = doc.add_object(Stream::new(
         Dictionary::new(),
-        b"q 36 0 0 36 20 20 cm /Ph Do Q q 36 0 0 36 80 20 cm /Norm Do Q q /GSop gs 36 0 0 36 160 20 cm /Op Do Q".to_vec(),
+        b"q 36 0 0 36 20 20 cm /Ph Do Q q 36 0 0 36 80 20 cm /Norm Do Q q /GSop gs 36 0 0 36 160 20 cm /Op Do Q q /GSop gs 36 0 0 36 240 20 cm /OpCal Do Q".to_vec(),
     ));
     let page = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => c,
         "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()],
         "Resources" => dictionary! {
-            "XObject" => dictionary! { "Ph" => photo, "Norm" => line_norm, "Op" => line_op },
+            "XObject" => dictionary! { "Ph" => photo, "Norm" => line_norm, "Op" => line_op, "OpCal" => line_op_cal },
             "ExtGState" => dictionary! { "GSop" => gs_op },
         },
     });
@@ -2947,7 +2998,7 @@ fn grayscale_skips_continuous_photo_and_applies_blacks_with_overprint() {
     s.device_gray = true;
     s.conformance_check = true;
 
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 2, "only the 2 line-art images, photo skipped: {sum:?}");
     assert_eq!(sum.lightened, 2, "{sum:?}");
     assert_eq!(sum.recolored, 2, "{sum:?}");
@@ -2962,6 +3013,10 @@ fn grayscale_skips_continuous_photo_and_applies_blacks_with_overprint() {
     let k = jbj_lib::pdf::content::fmt_num(f64::from(s.mask_black_level));
     assert!(stream_text.contains(&format!("{g} g /JBJ_Norm_1 Do")), "{stream_text}");
     assert!(stream_text.contains(&format!("0 0 0 {k} k /JBJ_Op_1 Do")), "{stream_text}");
+    assert!(stream_text.contains("/OpCal Do") && !stream_text.contains("JBJ_OpCal"), "calibrated gray in overprint untouched: {stream_text}");
+    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: true, rewrite_black: true, device_gray: true };
+    let scanned = jbj_lib::pdf::scan::scan(&jbj_lib::pdf::scan::load(&input).unwrap(), &opts, |_, _| {}).unwrap();
+    assert_eq!(scanned.calibrated_gray_overprint, 1);
 }
 
 #[test]
@@ -3158,4 +3213,167 @@ fn tiling_pattern_shared_with_untouched_page_clones_cleanly() {
     let p2_im_ref = p2_pat.dict.get(b"Resources").unwrap().as_dict().unwrap().get(b"XObject").unwrap().as_dict().unwrap().get(b"Im0").unwrap().as_reference().unwrap();
     let p2_im = out.get_object(p2_im_ref).unwrap().as_stream().unwrap();
     assert_eq!(p2_im.dict.get(b"Width").unwrap().as_i64().unwrap(), 300);
+}
+
+/// A minimal ICC profile with one `kTRC` curve of one entry (gamma, u8Fixed8); `space` is the
+/// profile's data colour space (`GRAY`, or anything else to make it unusable for a gray image).
+fn icc_gamma_profile(space: &[u8; 4], gamma: f64) -> Vec<u8> {
+    let mut p = vec![0u8; 132];
+    p[8..12].copy_from_slice(&0x0420_0000u32.to_be_bytes());
+    p[12..16].copy_from_slice(b"mntr");
+    p[16..20].copy_from_slice(space);
+    p[20..24].copy_from_slice(b"XYZ ");
+    p[36..40].copy_from_slice(b"acsp");
+    p[128..132].copy_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(b"kTRC");
+    p.extend_from_slice(&144u32.to_be_bytes());
+    p.extend_from_slice(&14u32.to_be_bytes());
+    p.extend_from_slice(b"curv\0\0\0\0");
+    p.extend_from_slice(&1u32.to_be_bytes());
+    p.extend_from_slice(&((gamma * 256.0).round() as u16).to_be_bytes());
+    let n = p.len() as u32;
+    p[0..4].copy_from_slice(&n.to_be_bytes());
+    p
+}
+
+/// Grayscale line art (a black block and a flat gray 128) in an ICC gray space, split with
+/// "Converti in DeviceGray": returns the output and the residue's colour space name and the
+/// value its gray area got.
+fn icc_gray_split(name: &str, profile: Vec<u8>) -> (jbj_lib::job::Summary, String, u8, jbj_lib::pdf::scan::ScanResult) {
+    let input = tmp(&format!("{name}.pdf"));
+    let output = tmp(&format!("Processed_{name}.pdf"));
+    let (w, h) = (120usize, 120usize);
+    let mut px = vec![255u8; w * h];
+    for y in 10..60 {
+        px[y * w + 10..y * w + 110].fill(0);
+    }
+    for y in 70..110 {
+        px[y * w + 10..y * w + 110].fill(128);
+    }
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    let icc = doc.add_object(Stream::new(dictionary! { "N" => 1 }, profile));
+    let im = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "BitsPerComponent" => 8,
+            "ColorSpace" => vec![Object::Name(b"ICCBased".to_vec()), icc.into()],
+        },
+        px,
+    ));
+    let c = doc.add_object(Stream::new(Dictionary::new(), b"q 72 0 0 72 20 20 cm /Im0 Do Q".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => c,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im } },
+    });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+    doc.save(&input).unwrap();
+
+    let mut s = settings(false);
+    s.printers = vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }];
+    s.grayscale = true;
+    s.device_gray = true;
+    s.conformance_check = true;
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: false, rewrite_black: false, device_gray: true };
+    let scanned = jbj_lib::pdf::scan::scan(&jbj_lib::pdf::scan::load(&input).unwrap(), &opts, |_, _| {}).unwrap();
+
+    let out = Document::load(&output).unwrap();
+    let pid = *out.get_pages().values().next().unwrap();
+    let (res, _) = out.get_page_resources(pid).unwrap();
+    let xo = res.unwrap().get(b"XObject").unwrap().as_dict().unwrap();
+    for (_, v) in xo.iter() {
+        let st = out.dereference(v).unwrap().1.as_stream().unwrap();
+        if st.dict.get(b"BitsPerComponent").ok().and_then(|o| o.as_i64().ok()) == Some(8) {
+            let cs = st.dict.get(b"ColorSpace").unwrap();
+            let cs_name = match out.dereference(cs).unwrap().1 {
+                Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
+                Object::Array(a) => String::from_utf8_lossy(a[0].as_name().unwrap()).into_owned(),
+                other => format!("{other:?}"),
+            };
+            let data = st.decompressed_content().unwrap_or_else(|_| st.content.clone());
+            return (sum, cs_name, data[90 * w + 60], scanned);
+        }
+    }
+    panic!("no gray residue in the output");
+}
+
+#[test]
+fn e2e_icc_gray_device_gray_follows_the_profile_curve() {
+    // linear profile (gamma 1.0): sample 128 is Y 0.50, sRGB-encoded about 188
+    let (sum, cs, v, scanned) = icc_gray_split("icc_linear", icc_gamma_profile(b"GRAY", 1.0));
+    assert_eq!(cs, "DeviceGray", "{sum:?}");
+    assert!((184..=192).contains(&v), "gray 128 through a linear profile must become ~188 in DeviceGray, got {v}");
+    assert_eq!(sum.device_gray, 1, "{sum:?}");
+    assert_eq!(sum.verified_pages, 1, "the conformance check (hayro, which applies the ICC profile) agrees: {sum:?}");
+    assert_eq!(scanned.icc_curve_skipped_dg, 0);
+    // gamma 2.2 profile: as DeviceGray already, samples kept
+    let (_, cs, v, _) = icc_gray_split("icc_22", icc_gamma_profile(b"GRAY", 2.2));
+    assert_eq!((cs.as_str(), v), ("DeviceGray", 128));
+}
+
+#[test]
+fn e2e_icc_gray_with_unreadable_curve_skips_device_gray() {
+    // N = 1 but an RGB profile: its tone curve cannot be used for a gray image
+    let (sum, cs, v, scanned) = icc_gray_split("icc_bad", icc_gamma_profile(b"RGB ", 1.0));
+    assert_eq!(cs, "ICCBased", "{sum:?}");
+    assert_eq!(v, 128, "samples kept");
+    assert_eq!(sum.device_gray, 0, "{sum:?}");
+    assert_eq!(scanned.icc_curve_skipped_dg, 1);
+}
+
+/// A form shared by a readable page and an unreadable one, drawn on the unreadable page after
+/// the point where its content stops parsing: the readable page is processed through a copy,
+/// the shared form and its image stay exactly as they were for the unreadable page.
+#[test]
+fn unreadable_page_protects_shared_form_drawn_after_the_error() {
+    let input = tmp("unreadable_shared_form.pdf");
+    let output = tmp("Processed_unreadable_shared_form.pdf");
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    let im = doc.add_object(checker_600());
+    let fm = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im } },
+        },
+        b"q 36 0 0 36 0 0 cm /Im0 Do Q".to_vec(),
+    ));
+    let c1 = doc.add_object(Stream::new(Dictionary::new(), b"q 1 0 0 1 50 50 cm /Fm Do Q".to_vec()));
+    let c2 = doc.add_object(Stream::new(Dictionary::new(), b"q (never closed Q q 1 0 0 1 50 50 cm /Fm Do Q".to_vec()));
+    let mut kids = Vec::new();
+    for c in [c1, c2] {
+        kids.push(Object::from(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => c,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Fm" => fm } },
+        })));
+    }
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+    doc.save(&input).unwrap();
+
+    let s = Settings { conformance_check: true, ..settings(false) };
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    assert_eq!((sum.unreadable_pages.clone(), sum.resampled, sum.verified_pages), (vec![2], 1, 1), "{sum:?}");
+
+    // what page 2 draws: its content, the form, the form's image
+    let reach = |d: &Document, page: u32| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let pid = *d.get_pages().get(&page).unwrap();
+        let p = d.get_dictionary(pid).unwrap();
+        let content = d.dereference(p.get(b"Contents").unwrap()).unwrap().1.as_stream().unwrap().content.clone();
+        let res = d.dereference(p.get(b"Resources").unwrap()).unwrap().1.as_dict().unwrap();
+        let fm = d.dereference(res.get(b"XObject").unwrap().as_dict().unwrap().get(b"Fm").unwrap()).unwrap().1.as_stream().unwrap();
+        let fres = d.dereference(fm.dict.get(b"Resources").unwrap()).unwrap().1.as_dict().unwrap();
+        let im = d.dereference(fres.get(b"XObject").unwrap().as_dict().unwrap().get(b"Im0").unwrap()).unwrap().1.as_stream().unwrap();
+        (content, fm.content.clone(), im.content.clone())
+    };
+    let (a, b) = (Document::load(&input).unwrap(), Document::load(&output).unwrap());
+    assert_eq!(reach(&a, 2), reach(&b, 2), "page 2, its form and the form's image must stay as they were");
+    let p1_content = |d: &Document| d.get_page_content(*d.get_pages().get(&1).unwrap());
+    let out_p1 = String::from_utf8_lossy(&p1_content(&b)).into_owned();
+    assert!(!out_p1.contains("/Fm Do"), "page 1 draws a processed copy of the form, not the shared one: {out_p1}");
 }
