@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "jbj"
-version = "0.2.37"
+version = "0.2.42"
 dependencies = [
  "fax",
  "flate2",

@@ -70,6 +70,8 @@ fn settings(debug: bool) -> Settings {
     Settings {
         printers: vec![Printer { name: "Indigo".into(), x: 812.8, y: 812.8 }],
         selected_printer: 0,
+        // the sample has a strip in the bleed (removal is off by default)
+        enable_remove_strips: true,
         debug,
         ..Settings::default()
     }
@@ -3376,4 +3378,127 @@ fn unreadable_page_protects_shared_form_drawn_after_the_error() {
     let p1_content = |d: &Document| d.get_page_content(*d.get_pages().get(&1).unwrap());
     let out_p1 = String::from_utf8_lossy(&p1_content(&b)).into_owned();
     assert!(!out_p1.contains("/Fm Do"), "page 1 draws a processed copy of the form, not the shared one: {out_p1}");
+}
+
+/// A tiny bitmap stretched over a huge area: its resampled size would need far more memory
+/// than the computer has. The job stops with "tooLarge" before allocating, nothing is written.
+#[test]
+fn image_too_large_for_memory_is_refused_cleanly() {
+    let input = tmp("huge_target.pdf");
+    let output = tmp("Processed_huge_target.pdf");
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    let im = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 16, "Height" => 16, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray" },
+        vec![0x55u8; 32],
+    ));
+    // 100000 pt ≈ 1389 inches: 1.67 million px per side at 1200 dpi
+    let c = doc.add_object(Stream::new(Dictionary::new(), b"q 100000 0 0 100000 0 0 cm /Im0 Do Q".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => c,
+        "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => im } },
+    });
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+    doc.save(&input).unwrap();
+    let s = Settings { printers: vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }], selected_printer: 0, ..Settings::default() };
+    match run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}) {
+        Err(JobError::Failed(code, detail)) => {
+            assert_eq!(code, "tooLarge", "{detail}");
+            assert!(detail.starts_with("page 1 image"), "{detail}");
+        }
+        other => panic!("expected tooLarge, got {other:?}"),
+    }
+    assert!(!output.exists());
+}
+
+
+/// An encrypted PDF, even one whose user password is empty (lopdf decrypts it on its own and
+/// drops /Encrypt), is refused by the analysis and by the job: JBJ never processes them.
+#[test]
+fn encrypted_pdf_is_refused_even_without_a_user_password() {
+    let input = tmp("encrypted.pdf");
+    let output = tmp("Processed_encrypted.pdf");
+    sample(&input);
+    let mut doc = Document::load(&input).unwrap();
+    let id = Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Hexadecimal);
+    doc.trailer.set("ID", Object::Array(vec![id.clone(), id]));
+    let version = lopdf::EncryptionVersion::V2 { document: &doc, owner_password: "owner", user_password: "", key_length: 128, permissions: lopdf::Permissions::all() };
+    let state = lopdf::EncryptionState::try_from(version).unwrap();
+    doc.encrypt(&state).unwrap();
+    doc.save(&input).unwrap();
+    assert!(matches!(load(&input), Err(jbj_lib::pdf::scan::ScanError::Encrypted)));
+    let s = settings(false);
+    let e = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
+    assert!(matches!(e, Err(JobError::Failed("encrypted", _))), "{e:?}");
+    assert!(!output.exists());
+}
+
+/// A colour-only change (K value) on an image drawn by many pages, where it cannot be changed in
+/// place (a page left untouched draws it too): one variant, written once and shared by every
+/// page, not one copy per page.
+#[test]
+fn colour_variant_of_a_shared_image_is_written_once() {
+    let input = tmp("shared_variant.pdf");
+    let output = tmp("Processed_shared_variant.pdf");
+    let mut doc = Document::with_version("1.6");
+    let pages = doc.new_object_id();
+    // 600 px over 36 pt = 1200 dpi: no resampling, only the black level changes
+    let row = 75usize;
+    let data: Vec<u8> = (0..600).flat_map(|y| (0..row).map(move |x| if (x + y / 8) % 2 == 0 { 0x00 } else { 0xFF })).collect();
+    let im = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 600, "Height" => 600, "BitsPerComponent" => 1,
+                      "ColorSpace" => vec![Object::Name(b"Indexed".to_vec()), Object::Name(b"DeviceRGB".to_vec()), 1.into(), Object::String(vec![0, 0, 0, 255, 255, 255], lopdf::StringFormat::Hexadecimal)] },
+        data,
+    ));
+    let jbig2 = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Filter" => "JBIG2Decode" },
+        vec![0u8; 8],
+    ));
+    let mut kids = Vec::new();
+    for p in 0..6 {
+        let (content, xo) = if p < 5 {
+            ("q 36 0 0 36 50 50 cm /Im0 Do Q".to_string(), dictionary! { "Im0" => im })
+        } else {
+            ("q 36 0 0 36 50 50 cm /Im0 Do Q q 10 0 0 10 150 150 cm /Jb Do Q".to_string(), dictionary! { "Im0" => im, "Jb" => jbig2 })
+        };
+        let c = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        kids.push(Object::Reference(doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => c,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+            "Resources" => dictionary! { "XObject" => xo },
+        })));
+    }
+    doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 6 }));
+    let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", cat);
+    doc.save(&input).unwrap();
+
+    let s = Settings { printers: vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }], selected_printer: 0, rewrite_black: true, mask_black_level: 0.85, ..Settings::default() };
+    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    assert_eq!(sum.untouched_pages, vec![6], "{sum:?}");
+    assert_eq!(sum.recolored, 5, "{sum:?}");
+    let out = Document::load(&output).unwrap();
+    let images: Vec<lopdf::ObjectId> = out
+        .objects
+        .iter()
+        .filter(|(_, o)| o.as_stream().is_ok_and(|st| st.dict.get(b"Width").ok().and_then(|w| w.as_i64().ok()) == Some(600)))
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(images.len(), 2, "the original (page 6) and one shared variant: {images:?}");
+    // pages 1–5 all draw the same variant object
+    let mut drawn = std::collections::HashSet::new();
+    for (n, pid) in out.get_pages() {
+        if n > 5 {
+            continue;
+        }
+        let (res, _) = out.get_page_resources(pid).unwrap();
+        let xo = out.dereference(res.unwrap().get(b"XObject").unwrap()).unwrap().1.as_dict().unwrap();
+        for (_, o) in xo.iter() {
+            drawn.insert(o.as_reference().unwrap());
+        }
+    }
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
 }

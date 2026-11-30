@@ -6,6 +6,7 @@ pub mod disk;
 pub mod imaging;
 pub mod job;
 pub mod log;
+pub mod memory;
 pub mod pdf;
 pub mod settings;
 
@@ -16,9 +17,18 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
-/// Cancel flag of the job in progress (None when idle).
+/// The job in progress (None when idle) and a Stop that arrived before it was registered.
 #[derive(Default)]
-pub struct JobState(Mutex<Option<Arc<AtomicBool>>>);
+pub struct JobState(Mutex<JobSlot>);
+
+#[derive(Default)]
+pub struct JobSlot {
+    /// Id given by the main window, cancel flag, temporary file of the save.
+    running: Option<(u64, Arc<AtomicBool>, std::path::PathBuf)>,
+    /// `cancel_job` for an id not started yet: the window awaits a listener before invoking
+    /// `start_job`, and a Stop in that gap must not be lost.
+    early_cancel: Option<u64>,
+}
 
 /// Generation counter + cancel flag for the active background PDF analysis.
 #[derive(Default)]
@@ -55,6 +65,8 @@ fn log_dir(app: &AppHandle) -> Option<PathBuf> {
 /// Current settings and the file they are saved to.
 pub struct AppState {
     settings: Mutex<Settings>,
+    /// Held across read → merge → save → store, so two windows saving at once never lose a change.
+    write: Mutex<()>,
     path: PathBuf,
     /// What the settings file lost at startup, until the main window has shown it.
     load_issue: Mutex<Option<settings::LoadIssue>>,
@@ -78,7 +90,16 @@ fn apply_menu(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     app.set_menu(m).map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Stores, saves to disk, refreshes the menu and tells every window.
+/// Reads the current settings, builds the next ones with `f` and commits them, all under the
+/// write lock.
+fn update(app: &AppHandle, f: impl FnOnce(&Settings) -> Result<Settings, String>) -> Result<Settings, String> {
+    let state = app.state::<AppState>();
+    let _w = state.write.lock().unwrap();
+    let next = f(&current(app))?;
+    commit(app, next)
+}
+
+/// Stores, saves to disk, refreshes the menu and tells every window (callers hold the write lock).
 fn commit(app: &AppHandle, next: Settings) -> Result<Settings, String> {
     let state = app.state::<AppState>();
     next.save(&state.path).map_err(|e| format!("cannot save settings: {e}"))?;
@@ -175,16 +196,17 @@ fn get_settings(app: AppHandle) -> Settings {
 /// Saves only the keys present in `patch`; returns the saved (validated) settings.
 #[tauri::command]
 async fn save_settings(app: AppHandle, patch: serde_json::Value) -> Result<Settings, String> {
-    let cur = current(&app);
-    let next = cur.merged(&patch)?;
-    if job_running(&app) && cur.changes_processing(&next) {
-        return Err("jobRunning".into());
-    }
-    commit(&app, next)
+    update(&app, |cur| {
+        let next = cur.merged(&patch)?;
+        if job_running(&app) && cur.changes_processing(&next) {
+            return Err("jobRunning".into());
+        }
+        Ok(next)
+    })
 }
 
 fn job_running(app: &AppHandle) -> bool {
-    app.state::<JobState>().0.lock().unwrap().is_some()
+    app.state::<JobState>().0.lock().unwrap().running.is_some()
 }
 
 /// Whether a job is running (the Settings window asks when it opens; later it follows `job-running`).
@@ -196,12 +218,13 @@ fn is_job_running(app: AppHandle) -> bool {
 /// Restores the default processing options and printers (keeps language and last folder).
 #[tauri::command]
 async fn reset_settings(app: AppHandle) -> Result<Settings, String> {
-    let cur = current(&app);
-    let next = cur.reset();
-    if job_running(&app) && cur.changes_processing(&next) {
-        return Err("jobRunning".into());
-    }
-    commit(&app, next)
+    update(&app, |cur| {
+        let next = cur.reset();
+        if job_running(&app) && cur.changes_processing(&next) {
+            return Err("jobRunning".into());
+        }
+        Ok(next)
+    })
 }
 
 /// The language the UI should use ("it" | "en"), resolving "follow the system".
@@ -226,7 +249,7 @@ struct ScanProgress {
 }
 
 /// Reads the PDF and decides what to do with each image (nothing is written).
-/// Errors are short codes the UI translates: "encrypted", "noPages", "cancelled", "unreadablePage: …", "open: …".
+/// Errors are short codes the UI translates: "encrypted", "noPages", "cancelled", "unreadablePage: …", "tooLarge: …", "open: …".
 #[tauri::command]
 async fn analyze_pdf(app: AppHandle, path: String) -> Result<Analysis, String> {
     let (gen_id, cancel) = cancel_active_analysis(&app);
@@ -266,21 +289,31 @@ async fn analyze_pdf(app: AppHandle, path: String) -> Result<Analysis, String> {
 }
 
 /// Processes the PDF and writes `output`. Resolves with the summary; errors are
-/// "cancelled", "busy" or "<code>: <detail>" (codes: encrypted, noPages, open, unreadablePage, image, rewrite, write, sameFile, noSpace).
+/// "cancelled", "busy" or "<code>: <detail>" (codes: encrypted, noPages, open, unreadablePage, image, tooLarge, rewrite, write, sameFile, noSpace).
 #[tauri::command]
-async fn start_job(app: AppHandle, path: String, output: String) -> Result<job::Summary, String> {
+async fn start_job(app: AppHandle, path: String, output: String, job_id: u64) -> Result<job::Summary, String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    {
+    let tmp = job::temp_path(std::path::Path::new(&output));
+    // registered and its settings taken under the settings write lock: a processing change
+    // saved at the same moment lands either before (used) or after (refused as jobRunning)
+    let s = {
+        let app_state = app.state::<AppState>();
+        let _w = app_state.write.lock().unwrap();
         let state = app.state::<JobState>();
-        let mut running = state.0.lock().unwrap();
-        if running.is_some() {
+        let mut slot = state.0.lock().unwrap();
+        if slot.running.is_some() {
             return Err("busy".into());
         }
-        *running = Some(cancel.clone());
-    }
+        if slot.early_cancel.take() == Some(job_id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        slot.running = Some((job_id, cancel.clone(), tmp.clone()));
+        current(&app)
+    };
+    // if JBJ quits or crashes while saving, the next start removes the temporary file
+    mark_temp(&app, Some(&tmp));
     let _ = app.emit("job-running", true);
     stop_active_analysis(&app);
-    let s = current(&app);
     let dir = log_dir(&app);
     let emitter = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -303,16 +336,56 @@ async fn start_job(app: AppHandle, path: String, output: String) -> Result<job::
     .await
     .map_err(|e| e.to_string())
     .and_then(|r| r);
-    *app.state::<JobState>().0.lock().unwrap() = None;
+    app.state::<JobState>().0.lock().unwrap().running = None;
+    mark_temp(&app, None);
     let _ = app.emit("job-running", false);
     result
 }
 
+/// File naming the temporary PDF of the job in progress (removed when the job ends).
+fn temp_marker(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("pending-save.txt"))
+}
+
+fn mark_temp(app: &AppHandle, tmp: Option<&std::path::Path>) {
+    let Some(marker) = temp_marker(app) else { return };
+    match tmp {
+        Some(t) => {
+            if let Some(dir) = marker.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&marker, t.to_string_lossy().as_bytes());
+        }
+        None => {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+}
+
+/// At startup: the temporary PDF of a job that never ended (JBJ quit or crashed while saving).
+fn clean_stale_temp(app: &AppHandle) {
+    let Some(marker) = temp_marker(app) else { return };
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        let tmp = std::path::PathBuf::from(text.trim());
+        // only a file JBJ names (`<output>.jbjtmp`)
+        if tmp.extension().is_some_and(|e| e == "jbjtmp") && tmp.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            log::Log::open(log_dir(app).as_deref(), false).line(&format!("removed the temporary file of an unfinished job: {}", tmp.display()));
+        }
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
 /// Asks the running job to stop (it stops before writing anything).
 #[tauri::command]
-fn cancel_job(app: AppHandle) {
-    if let Some(flag) = app.state::<JobState>().0.lock().unwrap().as_ref() {
-        flag.store(true, Ordering::Relaxed);
+fn cancel_job(app: AppHandle, job_id: u64) {
+    let state = app.state::<JobState>();
+    let mut slot = state.0.lock().unwrap();
+    match slot.running.as_ref() {
+        Some((id, flag, _)) if *id == job_id => flag.store(true, Ordering::Relaxed),
+        // not registered yet: `start_job` with this id starts already cancelled
+        None => slot.early_cancel = Some(job_id),
+        Some(_) => {}
     }
 }
 
@@ -351,13 +424,11 @@ fn reveal_log(app: AppHandle) -> Result<(), String> {
 }
 
 fn select_printer(app: &AppHandle, index: usize) -> Result<Settings, String> {
-    let next = current(app).merged(&serde_json::json!({ "selectedPrinter": index }))?;
-    commit(app, next)
+    update(app, |cur| cur.merged(&serde_json::json!({ "selectedPrinter": index })))
 }
 
 fn clear_recent(app: &AppHandle) -> Result<(), String> {
-    let next = current(app).merged(&serde_json::json!({ "recentFiles": [] }))?;
-    commit(app, next).map(|_| ())
+    update(app, |cur| cur.merged(&serde_json::json!({ "recentFiles": [] }))).map(|_| ())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -375,7 +446,8 @@ pub fn run() {
                 log::Log::open(log_dir(app.handle()).as_deref(), false).line(&format!("settings file {}: {issue:?}", path.display()));
             }
             apply_menu(app.handle(), &loaded).map_err(std::io::Error::other)?;
-            app.manage(AppState { settings: Mutex::new(loaded), path, load_issue: Mutex::new(load_issue) });
+            clean_stale_temp(app.handle());
+            app.manage(AppState { settings: Mutex::new(loaded), write: Mutex::new(()), path, load_issue: Mutex::new(load_issue) });
             Ok(())
         })
         .on_menu_event(|app, event| {

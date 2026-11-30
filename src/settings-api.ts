@@ -64,7 +64,7 @@ const DEFAULTS: Settings = {
   lastpath: "",
   recentFiles: [],
   enableResize: true,
-  enableRemoveStrips: true,
+  enableRemoveStrips: false,
   grayscale: false,
   adaptiveDownscale: true,
   blackLift: 0,

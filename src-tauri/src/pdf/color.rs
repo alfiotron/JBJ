@@ -134,17 +134,26 @@ pub struct Fill {
     pub overprint: bool,
 }
 
+/// Tolerance of "pure black" on fill values (rounding of the numbers written in the PDF).
+const BLACK_EPS: f64 = 0.002;
+
 impl Fill {
+    /// Black printed as black: gray 0, RGB 0 0 0, CMYK 0 0 0 100 or the `Black` separation at
+    /// 100 %. Not a tint of black (K 95 %), not a rich black (C, M or Y under the K), not a spot
+    /// colour, DeviceN, pattern or anything else: the blue-noise holes, the K value and
+    /// DeviceGray are only for this black.
     pub fn is_black(&self) -> bool {
         let v = &self.values;
         if self.op.is_none() && self.space == Space::DeviceGray {
             return true;
         }
+        let zero = |x: f64| x <= BLACK_EPS;
+        let full = |x: f64| x >= 1.0 - BLACK_EPS;
         match (self.space, v.len()) {
-            (Space::DeviceGray | Space::Gray, 1) => v[0] <= 0.05,
-            (Space::DeviceRGB | Space::Rgb, 3) => v.iter().all(|&x| x <= 0.05),
-            (Space::DeviceCMYK | Space::Cmyk, 4) => v[0] <= 0.05 && v[1] <= 0.05 && v[2] <= 0.05 && v[3] >= 0.95,
-            (Space::SepBlack, 1) => v[0] >= 0.95,
+            (Space::DeviceGray | Space::Gray, 1) => zero(v[0]),
+            (Space::DeviceRGB | Space::Rgb, 3) => v.iter().all(|&x| zero(x)),
+            (Space::DeviceCMYK | Space::Cmyk, 4) => zero(v[0]) && zero(v[1]) && zero(v[2]) && full(v[3]),
+            (Space::SepBlack, 1) => full(v[0]),
             _ => false,
         }
     }

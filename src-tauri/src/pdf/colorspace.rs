@@ -144,45 +144,83 @@ pub fn read(doc: &Document, obj: &Object, resources: Option<&Dictionary>, depth:
     }
 }
 
-/// Lookup entry perceived as black (Java `isLookupEntryBlack`), including `Indexed` over `/Separation /Black`.
+/// Palette entry that is black printed as black: gray 0, RGB 0 0 0, CMYK 0 0 0 100, or 100 %
+/// of `/Separation /Black` (one step of tolerance for 8-bit rounding). Tints of black, rich
+/// blacks and colours are not.
 fn lookup_entry_black(lookup: &[u8], off: usize, n: usize, base: &str) -> bool {
-    if off + n > lookup.len() || base == "Separation" {
+    if off + n > lookup.len() || base == "Separation" || base == "DeviceN" {
         return false;
     }
     let v = &lookup[off..off + n];
     if base == "Separation:Black" {
-        return n == 1 && v[0] > 204;
+        return n == 1 && v[0] >= 254;
     }
     match n {
-        1 => v[0] < 32,
-        3 => v.iter().all(|&x| x < 32),
-        4 => {
-            let cmy_low = v[0] < 32 && v[1] < 32 && v[2] < 32;
-            cmy_low && v[3] > 204 // includes K = 255
-        }
+        1 | 3 => v.iter().all(|&x| x <= 1),
+        4 => v[0] <= 1 && v[1] <= 1 && v[2] <= 1 && v[3] >= 254,
         _ => false,
     }
 }
 
-/// Non-stencil bitmap: is the ink (the "on" color) black? (Java `isBitmapInkBlack`)
-pub fn bitmap_ink_is_black(cs: Option<&ColorSpaceInfo>) -> bool {
+/// The two palette entries a 1-bit `Indexed` image uses (sample 0, sample 1), through /Decode.
+fn indexed_entries(hival: i64, n: usize, decode: Option<(f64, f64)>) -> (usize, usize) {
+    let entry = |sample: u8| -> usize {
+        let v = match decode {
+            Some((d0, d1)) => if sample == 0 { d0 } else { d1 },
+            None => f64::from(sample),
+        };
+        ((v + 0.5).floor() as i64).clamp(0, hival) as usize * n
+    };
+    (entry(0), entry(1))
+}
+
+/// Non-stencil image: does its ink print black as black? A 1-component gray whose darker
+/// sample (through `decode`, the image's /Decode pair) is gray 0; a 1-bit `Indexed` whose two
+/// entries are one pure black and one other colour. Spot colours, DeviceN, multi-channel and
+/// tinted inks are not black.
+pub fn image_ink_is_black(cs: Option<&ColorSpaceInfo>, decode: Option<(f64, f64)>) -> bool {
     let Some(cs) = cs else { return false };
-    match cs.name.as_str() {
-        "DeviceN" | "Separation" | "Separation:Black" => false,
-        "Indexed" => {
-            let Some((base, n, hival, lookup)) = &cs.indexed else { return false };
-            if *hival < 1 || base == "DeviceN" {
-                return false;
-            }
-            let n = *n as usize;
-            let needed = (*hival as usize + 1) * n;
-            if lookup.len() < needed {
-                return false;
-            }
-            (0..=*hival as usize).any(|i| lookup_entry_black(lookup, i * n, n, base))
+    if let Some((base, n, hival, lookup)) = &cs.indexed {
+        let n = usize::from(*n);
+        if *hival < 1 || n == 0 || lookup.len() < (*hival as usize + 1) * n {
+            return false;
         }
-        _ => true,
+        let (e0, e1) = indexed_entries(*hival, n, decode);
+        return lookup_entry_black(lookup, e0, n, base) != lookup_entry_black(lookup, e1, n, base);
     }
+    let gray = cs.components == 1 && matches!(cs.name.as_str(), "DeviceGray" | "CalGray" | "ICCBased");
+    gray && decode.map_or(0.0, |(d0, d1)| d0.min(d1)) <= 0.002
+}
+
+/// Lookup entry that is paper: white in gray / RGB, no ink in CMYK or `/Separation /Black`
+/// (within 2 %).
+fn lookup_entry_white(lookup: &[u8], off: usize, n: usize, base: &str) -> bool {
+    if off + n > lookup.len() {
+        return false;
+    }
+    let v = &lookup[off..off + n];
+    match (base, n) {
+        ("Separation:Black", 1) => v[0] <= 5,
+        ("Separation" | "DeviceN", _) => false,
+        (_, 1) | (_, 3) => v.iter().all(|&x| x >= 250),
+        (_, 4) => v.iter().all(|&x| x <= 5),
+        _ => false,
+    }
+}
+
+/// A 1-bit `Indexed` image whose two sample values (through `decode`, the image's /Decode
+/// pair) print black and paper white. Only such a palette may become DeviceGray: a coloured
+/// entry (a yellow background behind black line art) would turn into paper.
+pub fn indexed_is_black_on_white(cs: &ColorSpaceInfo, decode: Option<(f64, f64)>) -> bool {
+    let Some((base, n, hival, lookup)) = &cs.indexed else { return false };
+    let n = usize::from(*n);
+    if *hival < 1 || n == 0 {
+        return false;
+    }
+    let (e0, e1) = indexed_entries(*hival, n, decode);
+    let black = |off| lookup_entry_black(lookup, off, n, base);
+    let white = |off| lookup_entry_white(lookup, off, n, base);
+    (black(e0) && white(e1)) || (white(e0) && black(e1))
 }
 
 /// Color spaces that can safely be remapped to DeviceGray (Java `csSafeForDG`).
@@ -411,24 +449,34 @@ mod tests {
         ]);
         let cs = read(&doc, &idx, None, 0).unwrap();
         assert_eq!(cs.name, "Indexed");
-        assert!(bitmap_ink_is_black(Some(&cs)));
+        assert!(image_ink_is_black(Some(&cs), None));
     }
 
     #[test]
-    fn ink_rules_match_java() {
-        assert!(bitmap_ink_is_black(Some(&ColorSpaceInfo::simple("DeviceGray", 1))));
-        assert!(bitmap_ink_is_black(Some(&ColorSpaceInfo::simple("ICCBased", 4))));
-        assert!(!bitmap_ink_is_black(Some(&ColorSpaceInfo::simple("Separation", 1))));
-        assert!(!bitmap_ink_is_black(Some(&ColorSpaceInfo::simple("DeviceN", 2))));
-        assert!(!bitmap_ink_is_black(None));
-        // white + red: not black
-        assert!(!bitmap_ink_is_black(Some(&indexed("DeviceRGB", 3, &[255, 255, 255, 255, 0, 0]))));
-        // CMYK rich black with low CMY
-        assert!(bitmap_ink_is_black(Some(&indexed("DeviceCMYK", 4, &[0, 0, 0, 0, 10, 10, 10, 230]))));
-        // CMYK with high cyan is not black
-        assert!(!bitmap_ink_is_black(Some(&indexed("DeviceCMYK", 4, &[0, 0, 0, 0, 200, 10, 10, 255]))));
+    fn only_black_printed_as_black_is_black_ink() {
+        let gray = ColorSpaceInfo::simple("DeviceGray", 1);
+        assert!(image_ink_is_black(Some(&gray), None));
+        assert!(image_ink_is_black(Some(&gray), Some((1.0, 0.0))));
+        // /Decode [0.3 1]: the ink is gray 0.3, a tint
+        assert!(!image_ink_is_black(Some(&gray), Some((0.3, 1.0))));
+        assert!(image_ink_is_black(Some(&ColorSpaceInfo::simple("ICCBased", 1)), None));
+        // multi-channel, spot, DeviceN: never black ink
+        assert!(!image_ink_is_black(Some(&ColorSpaceInfo::simple("ICCBased", 4)), None));
+        assert!(!image_ink_is_black(Some(&ColorSpaceInfo::simple("DeviceCMYK", 4)), None));
+        assert!(!image_ink_is_black(Some(&ColorSpaceInfo::simple("Separation", 1)), None));
+        assert!(!image_ink_is_black(Some(&ColorSpaceInfo::simple("DeviceN", 2)), None));
+        assert!(!image_ink_is_black(None, None));
+        // palettes: one pure black entry and one other colour
+        assert!(image_ink_is_black(Some(&indexed("DeviceRGB", 3, &[255, 255, 255, 0, 0, 0])), None));
+        assert!(image_ink_is_black(Some(&indexed("DeviceCMYK", 4, &[0, 0, 0, 0, 0, 0, 0, 255])), None));
+        assert!(image_ink_is_black(Some(&indexed("DeviceRGB", 3, &[255, 230, 0, 0, 0, 0])), None), "black on yellow: the black is black");
+        // white + red, a tint of black (K 90 %), a rich black: not black
+        assert!(!image_ink_is_black(Some(&indexed("DeviceRGB", 3, &[255, 255, 255, 255, 0, 0])), None));
+        assert!(!image_ink_is_black(Some(&indexed("DeviceCMYK", 4, &[0, 0, 0, 0, 0, 0, 0, 230])), None));
+        assert!(!image_ink_is_black(Some(&indexed("DeviceCMYK", 4, &[0, 0, 0, 0, 60, 40, 40, 255])), None));
+        assert!(!image_ink_is_black(Some(&indexed("DeviceGray", 1, &[30, 255])), None));
         // short lookup
-        assert!(!bitmap_ink_is_black(Some(&indexed("DeviceGray", 1, &[255]))));
+        assert!(!image_ink_is_black(Some(&indexed("DeviceGray", 1, &[255])), None));
     }
 
     #[test]
@@ -439,6 +487,16 @@ mod tests {
         assert!(!safe_for_device_gray(Some(&rgb), false));
         assert!(safe_for_device_gray(Some(&rgb), true));
         assert!(!safe_for_device_gray(Some(&ColorSpaceInfo::simple("Separation", 1)), true));
+        let idx = |base: &str, n: u8, lookup: Vec<u8>| ColorSpaceInfo { name: "Indexed".into(), components: 1, indexed: Some((base.into(), n, 1, lookup)) };
+        // [white, black] and [black, white] (also through /Decode [1 0]) may become DeviceGray
+        assert!(indexed_is_black_on_white(&idx("DeviceRGB", 3, vec![255, 255, 255, 0, 0, 0]), None));
+        assert!(indexed_is_black_on_white(&idx("DeviceCMYK", 4, vec![0, 0, 0, 255, 0, 0, 0, 0]), None));
+        assert!(indexed_is_black_on_white(&idx("DeviceGray", 1, vec![0, 255]), Some((1.0, 0.0))));
+        // [yellow, black]: the yellow would become paper
+        assert!(!indexed_is_black_on_white(&idx("DeviceRGB", 3, vec![255, 230, 0, 0, 0, 0]), None));
+        assert!(!indexed_is_black_on_white(&idx("DeviceCMYK", 4, vec![0, 0, 255, 0, 0, 0, 0, 255]), None));
+        // [black, black] or [white, white]: nothing to map
+        assert!(!indexed_is_black_on_white(&idx("DeviceGray", 1, vec![0, 0]), None));
     }
 
     #[test]
@@ -472,7 +530,7 @@ mod tests {
         assert_eq!(info.name, "Indexed");
         let (_, n, hival, lookup) = info.indexed.as_ref().unwrap();
         assert_eq!((*n, *hival, lookup.as_slice()), (1, 1, &[255, 0][..]));
-        assert!(bitmap_ink_is_black(Some(&info)));
+        assert!(image_ink_is_black(Some(&info), None));
     }
 
     #[test]
@@ -494,11 +552,11 @@ mod tests {
             ])
         };
         let black_cs = read(&doc, &idx(b"Black"), None, 0).unwrap();
-        assert!(bitmap_ink_is_black(Some(&black_cs)));
+        assert!(image_ink_is_black(Some(&black_cs), None));
         assert!(safe_for_device_gray(Some(&black_cs), true));
 
         let spot_cs = read(&doc, &idx(b"PANTONE 185 C"), None, 0).unwrap();
-        assert!(!bitmap_ink_is_black(Some(&spot_cs)));
+        assert!(!image_ink_is_black(Some(&spot_cs), None));
         assert!(!safe_for_device_gray(Some(&spot_cs), true));
     }
 

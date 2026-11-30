@@ -15,6 +15,8 @@ pub enum ExtractError {
     /// Compression the app cannot decode yet (JBIG2, JPX, DCT for line art, CCITT K>0…).
     Unsupported(String),
     Damaged(String),
+    /// Declared size beyond what JBJ accepts ([`crate::memory`]): stopped before allocating.
+    TooLarge(String),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -22,6 +24,7 @@ impl std::fmt::Display for ExtractError {
         match self {
             ExtractError::Unsupported(s) => write!(f, "unsupported image data ({s})"),
             ExtractError::Damaged(s) => write!(f, "damaged image data ({s})"),
+            ExtractError::TooLarge(s) => write!(f, "image too large ({s})"),
         }
     }
 }
@@ -218,7 +221,7 @@ fn decode_parms(doc: &Document, d: &Dictionary, index: usize) -> Option<Dictiona
     }
 }
 
-fn decode_array(doc: &Document, d: &Dictionary) -> Option<(f64, f64)> {
+pub(crate) fn decode_array(doc: &Document, d: &Dictionary) -> Option<(f64, f64)> {
     let a = deref(doc, d.get(b"Decode").ok()?).as_array().ok()?;
     Some((num(deref(doc, a.first()?))?, num(deref(doc, a.get(1)?))?))
 }
@@ -234,9 +237,11 @@ fn ccitt_decode(doc: &Document, data: &[u8], parms: Option<&Dictionary>, width: 
         return Err(ExtractError::Damaged(format!("CCITT Columns {columns} ≠ Width {width}")));
     }
     let bpr = Bitmap::bytes_per_row(width);
+    let total = sample_bytes(width, height, 1)?;
     // start all white
     let white_byte = if black_is_1 { 0x00 } else { 0xFF };
-    let mut out = vec![white_byte; bpr * height as usize];
+    let mut out = vec![white_byte; total];
+    debug_assert_eq!(total, bpr * height as usize);
     let mut row = 0usize;
     {
         let mut line_cb = |changes: &[u32]| {
@@ -255,22 +260,50 @@ fn ccitt_decode(doc: &Document, data: &[u8], parms: Option<&Dictionary>, width: 
             }
             row += 1;
         };
-        let ok = if k < 0 {
-            fax::decoder::decode_g4(data.iter().copied(), width, Some(height), &mut line_cb)
+        if k < 0 {
+            let ok = fax::decoder::decode_g4(data.iter().copied(), width, Some(height), &mut line_cb);
+            if ok.is_none() || row < height as usize {
+                return Err(ExtractError::Damaged(format!("CCITT stream truncated at row {row} of {height}")));
+            }
         } else if k == 0 {
-            fax::decoder::decode_g3(data.iter().copied(), &mut line_cb)
+            // Group 3 1-D, with or without end-of-line codes (PDF default: without)
+            let byte_align = get(b"EncodedByteAlign").and_then(|o| o.as_bool().ok()).unwrap_or(false);
+            let end_of_line = get(b"EndOfLine").and_then(|o| o.as_bool().ok()).unwrap_or(false);
+            if let Err(e) = crate::imaging::g3::decode(data, width, height, byte_align, end_of_line, &mut line_cb) {
+                return Err(ExtractError::Damaged(format!("CCITT Group 3: {e}")));
+            }
         } else {
             return Err(ExtractError::Unsupported("CCITT K>0".into()));
-        };
-        if (k < 0 && ok.is_none()) || row < height as usize {
-            return Err(ExtractError::Damaged(format!("CCITT stream truncated at row {row} of {height}")));
         }
     }
     Ok(out)
 }
 
 /// Raw decoded samples of an image stream (filters applied).
-fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32) -> Result<Vec<u8>, ExtractError> {
+/// Bytes of `width × height` samples of `bits` bits (rows padded to a byte), refused over
+/// [`crate::memory::MAX_STREAM_BYTES`].
+fn sample_bytes(width: u32, height: u32, bits: u32) -> Result<usize, ExtractError> {
+    let row = (u64::from(width) * u64::from(bits)).div_ceil(8);
+    let total = row.saturating_mul(u64::from(height));
+    if total > crate::memory::MAX_STREAM_BYTES {
+        return Err(ExtractError::TooLarge(format!("{width}×{height} px, {bits} bit")));
+    }
+    Ok(total as usize)
+}
+
+/// /Width or /Height as declared (absurd values are refused, not wrapped).
+fn dimension(doc: &Document, d: &Dictionary, key: &[u8]) -> Result<u32, ExtractError> {
+    let v = int_of(doc, d, key).unwrap_or(0);
+    if v <= 0 {
+        return Ok(0);
+    }
+    u32::try_from(v).map_err(|_| ExtractError::TooLarge(format!("/{} {v}", String::from_utf8_lossy(key))))
+}
+
+/// The image samples, decoded. Only the bytes of `width × height` samples of `bits` bits are
+/// kept (what follows the last row is never read), so a Flate stream never expands further.
+fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32, bits: u32) -> Result<Vec<u8>, ExtractError> {
+    let need = sample_bytes(width, height, bits)?;
     let d = &stream.dict;
     let f = filters(doc, d);
     if let Some(bad) = f.iter().find(|x| matches!(x.as_str(), "JBIG2Decode" | "JPXDecode" | "DCTDecode" | "DCT" | "Crypt")) {
@@ -284,7 +317,13 @@ fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32) -> 
             if let Some(unknown) = f.iter().find(|x| !is_supported_stream_filter(x)) {
                 return Err(ExtractError::Unsupported(unknown.clone()));
             }
-            super::content::stream_bytes(doc, stream).map_err(ExtractError::Damaged)
+            super::content::stream_bytes_capped(doc, stream, need as u64, super::content::Cap::Truncate).map_err(|e| {
+                if e.starts_with(super::content::TOO_LARGE) {
+                    ExtractError::TooLarge(e)
+                } else {
+                    ExtractError::Damaged(e)
+                }
+            })
         }
     }
 }
@@ -317,7 +356,8 @@ pub fn empty_bit(doc: &Document, d: &Dictionary, cs: Option<&ColorSpaceInfo>, is
                     }
                     let v = &lookup[off..off + n];
                     match (base.as_str(), n) {
-                        ("Separation" | "Separation:Black", 1) => v[0] as f32 / 255.0,
+                        // tints are amounts of ink (one-colorant DeviceN too)
+                        ("Separation" | "Separation:Black" | "DeviceN", 1) => v[0] as f32 / 255.0,
                         (_, 1) => 1.0 - v[0] as f32 / 255.0,
                         (_, 3) => 1.0 - (0.2126 * v[0] as f32 + 0.7152 * v[1] as f32 + 0.0722 * v[2] as f32) / 255.0,
                         (_, 4) => ((v[0] as u32 + v[1] as u32 + v[2] as u32 + v[3] as u32) as f32 / (4.0 * 255.0)).min(1.0),
@@ -328,21 +368,29 @@ pub fn empty_bit(doc: &Document, d: &Dictionary, cs: Option<&ColorSpaceInfo>, is
             }
         }
     }
+    // the sample decoding to "no ink": 1.0 in gray (white), 0.0 in a Separation / DeviceN tint
+    let subtractive = cs.is_some_and(is_tint_space);
     match decode_array(doc, d) {
-        Some((d0, d1)) if d0 > d1 => 0,
-        _ => 1,
+        Some((d0, d1)) if d0 > d1 => u8::from(subtractive),
+        _ => u8::from(!subtractive),
     }
+}
+
+/// A one-component space whose value is an amount of ink (ISO 32000-1 §8.6.6.4–5): sample 1
+/// with the default /Decode is full tint, not paper.
+fn is_tint_space(cs: &ColorSpaceInfo) -> bool {
+    cs.indexed.is_none() && cs.components == 1 && (cs.name.starts_with("Separation") || cs.name == "DeviceN")
 }
 
 /// A 1-bit image ready for the resampler (photometric = which bit is ink).
 pub fn bitmap(doc: &Document, stream: &Stream, cs: Option<&ColorSpaceInfo>, is_stencil: bool) -> Result<Bitmap, ExtractError> {
     let d = &stream.dict;
-    let width = int_of(doc, d, b"Width").unwrap_or(0).unsigned_abs() as u32;
-    let height = int_of(doc, d, b"Height").unwrap_or(0).unsigned_abs() as u32;
+    let width = dimension(doc, d, b"Width")?;
+    let height = dimension(doc, d, b"Height")?;
     if width == 0 || height == 0 {
         return Err(ExtractError::Damaged("image without size".into()));
     }
-    let mut data = decoded_samples(doc, stream, width, height)?;
+    let mut data = decoded_samples(doc, stream, width, height, 1)?;
     let need = Bitmap::bytes_per_row(width)
         .checked_mul(height as usize)
         .ok_or_else(|| ExtractError::Damaged("image dimensions overflow".into()))?;
@@ -368,8 +416,8 @@ pub fn gray8_with_cs(
     resources: Option<&Dictionary>,
 ) -> Result<(u32, u32, Vec<u8>), ExtractError> {
     let d = &stream.dict;
-    let width = int_of(doc, d, b"Width").unwrap_or(0).unsigned_abs() as u32;
-    let height = int_of(doc, d, b"Height").unwrap_or(0).unsigned_abs() as u32;
+    let width = dimension(doc, d, b"Width")?;
+    let height = dimension(doc, d, b"Height")?;
     if width == 0 || height == 0 {
         return Err(ExtractError::Damaged("grayscale image without size".into()));
     }
@@ -383,7 +431,7 @@ pub fn gray8_with_cs(
     if !colorspace::safe_for_device_gray(cs.as_ref(), false) {
         return Err(ExtractError::Unsupported("grayscale in a non-gray color space".into()));
     }
-    let mut px = decoded_samples(doc, stream, width, height)?;
+    let mut px = decoded_samples(doc, stream, width, height, 8)?;
     let need = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| ExtractError::Damaged("grayscale dimensions overflow".into()))?;
@@ -535,6 +583,47 @@ mod tests {
             indexed: Some(("DeviceCMYK".into(), 4, 1, vec![0, 0, 0, 255, 0, 0, 0, 0])),
         };
         assert_eq!(empty_bit(&doc, &plain, Some(&idx2), false), 1);
+        // Separation / one-colorant DeviceN: sample 1 is full tint, sample 0 is paper
+        for name in ["Separation", "Separation:Black", "DeviceN"] {
+            assert_eq!(empty_bit(&doc, &plain, Some(&cs(name)), false), 0, "{name}");
+            assert_eq!(empty_bit(&doc, &inverted, Some(&cs(name)), false), 1, "{name}");
+        }
+        // Indexed over a one-colorant DeviceN [no ink, full ink]: sample 0 is paper
+        let idx3 = ColorSpaceInfo { name: "Indexed".into(), components: 1, indexed: Some(("DeviceN".into(), 1, 1, vec![0, 255])) };
+        assert_eq!(empty_bit(&doc, &plain, Some(&idx3), false), 0);
+    }
+
+    #[test]
+    fn huge_declared_sizes_are_refused_before_allocating() {
+        let doc = Document::with_version("1.5");
+        // a few bytes of CCITT declaring 200000 × 200000 px (5 GB of samples)
+        let ccitt = Stream::new(
+            dictionary! { "Width" => 200_000, "Height" => 200_000, "BitsPerComponent" => 1, "Filter" => "CCITTFaxDecode",
+                          "DecodeParms" => dictionary! { "K" => -1, "Columns" => 200_000 } },
+            vec![0u8; 16],
+        );
+        assert!(matches!(bitmap(&doc, &ccitt, None, true), Err(ExtractError::TooLarge(_))));
+        // a width that does not fit 32 bits is refused, not wrapped to a small one
+        let wide = Stream::new(dictionary! { "Width" => (1i64 << 32) + 8, "Height" => 1, "BitsPerComponent" => 1 }, vec![0u8; 16]);
+        assert!(matches!(bitmap(&doc, &wide, None, true), Err(ExtractError::TooLarge(_))));
+        let gray = Stream::new(dictionary! { "Width" => 60_000, "Height" => 60_000, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" }, vec![0u8; 16]);
+        assert!(matches!(gray8_with_cs(&doc, &gray, None, None), Err(ExtractError::TooLarge(_))));
+    }
+
+    #[test]
+    fn flate_bomb_is_inflated_only_up_to_the_samples() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        // 64 MB of zeros compress to ~64 KB; the 100 × 100 image needs 1300 bytes
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![0u8; 1 << 20];
+        for _ in 0..64 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let doc = Document::with_version("1.5");
+        let st = Stream::new(dictionary! { "Width" => 100, "Height" => 100, "BitsPerComponent" => 1, "Filter" => "FlateDecode" }, enc.finish().unwrap());
+        let bm = bitmap(&doc, &st, None, true).unwrap();
+        assert_eq!(bm.data.len(), 13 * 100);
     }
 
     #[test]

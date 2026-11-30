@@ -3,6 +3,7 @@
 
 pub mod bluenoise;
 pub mod copydot;
+pub mod g3;
 pub mod g4;
 pub mod random;
 pub mod resize;

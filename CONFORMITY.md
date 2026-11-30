@@ -1,6 +1,6 @@
 # Controlli di sicurezza dell’uscita — come funzionano oggi
 
-Documento di riferimento tecnico (versione 0.2.37). Descrive i controlli che JBJ esegue prima di consegnare il PDF elaborato: quelli **sempre attivi** e la **Verifica di conformità** opzionale. Per l’operatore la spiegazione è in `GUIDA_UTENTE.md`; la storia delle decisioni è in `PORTING.md`.
+Documento di riferimento tecnico (versione 0.2.42). Descrive i controlli che JBJ esegue prima di consegnare il PDF elaborato: quelli **sempre attivi** e la **Verifica di conformità** opzionale. Per l’operatore la spiegazione è in `GUIDA_UTENTE.md`; la storia delle decisioni è in `PORTING.md`.
 
 Regola generale: **fail-fast**. Se un controllo non passa, JBJ non scrive nessun PDF (il file temporaneo viene cancellato) e indica la pagina e il motivo; i dettagli vanno in `jbj.log`. Le uniche eccezioni sono le pagine che JBJ lascia **intatte al byte** di proposito (vedi sotto): non bloccano il libro, vengono segnalate e i controlli verificano che restino identiche.
 
@@ -45,9 +45,9 @@ Il file temporaneo viene riletto **dal disco**: con lopdf e con lo stesso scanne
 - immagini ricampionate esattamente ai DPI della stampante su entrambi gli assi della pagina (stessa regola della scansione: 3 decimali, 0,01 dpi);
 - immagini sparite solo se sono strisce fuori dal formato di taglio e l’opzione è attiva;
 - campioni uguali, salvo quando un’impostazione li riscrive: ricampionamento, retino, separazione dei grigi, DeviceGray su grigi CalGray / ICC a 1 canale;
-- stesso spazio colore (DeviceGray solo se richiesto, mai sulle tinte piatte); tavolozze Indexed cambiate solo sul nero puro;
+- stesso spazio colore (DeviceGray solo se richiesto, mai sulle tinte piatte, e su una tavolozza a 1 bit solo se il suo colore più chiaro era bianco carta); tavolozze Indexed cambiate solo sul nero puro;
 - stessa polarità del nero per immagini a 1 campione e maschere;
-- colori di riempimento delle maschere invariati (il nero solo al valore K o in DeviceGray), sovrastampa invariata;
+- colori di riempimento delle maschere invariati; cambia solo il nero stampato nero (K 100 % senza C, M, Y; grigio 0; RGB 0 0 0; `Black` al 100 %), e solo al valore K o in DeviceGray; sovrastampa invariata;
 - maschere di trasparenza non perse né aggiunte, e della nuova dimensione quando seguono l’immagine;
 - bit per pixel dichiarati coerenti con i campioni;
 - **stesse pagine illeggibili** dell’originale: nessuna pagina diventa illeggibile per colpa della riscrittura.
@@ -69,7 +69,7 @@ Per ogni pagina servono quattro rendering, cinque con le rimozioni:
 | `orig_true` | l’originale com’è, solo sulle pagine con rimozioni (controllo 3) |
 
 ### L’originale senza ricaricarlo
-Quando il lavoro apre il PDF, con la verifica attiva, `OriginalIndex::build` (`pdf/original.rs`) tiene uno **scheletro** dell’originale: tutti gli oggetti, con gli stream svuotati, e la posizione dei byte di ogni stream nel file. La posizione viene da lopdf oppure si ricava dall’offset nella tabella xref, e ogni intervallo viene confrontato byte per byte con ciò che lopdf ha letto. Durante la verifica ogni blocco copia dallo scheletro i suoi oggetti e rilegge dal disco solo i propri stream. Se l’indice non si può costruire (file cifrato, posizioni non verificabili), l’originale viene ricaricato per intero come prima, e il motivo va nel log. Se il file cambia sul disco durante il lavoro, la rilettura fallisce e il lavoro si ferma: non viene mai confrontato con byte diversi da quelli caricati.
+Quando il lavoro apre il PDF, con la verifica attiva, `OriginalIndex::build` (`pdf/original.rs`) tiene uno **scheletro** dell’originale: tutti gli oggetti, con gli stream svuotati, e la posizione dei byte di ogni stream nel file. La posizione viene da lopdf oppure si ricava dall’offset nella tabella xref, e ogni intervallo viene confrontato byte per byte con ciò che lopdf ha letto. Durante la verifica ogni blocco copia dallo scheletro i suoi oggetti e rilegge dal disco solo i propri stream. Se l’indice non si può costruire (file cifrato, posizioni non verificabili), l’originale viene ricaricato per intero come prima, e il motivo va nel log. Il file resta aperto dall’indicizzazione: se viene sostituito sul disco con lo stesso nome, si leggono comunque i byte indicizzati; se viene riscritto al suo posto (lunghezza o data di modifica diverse), la rilettura fallisce e il lavoro si ferma: non viene mai confrontato con byte diversi da quelli caricati.
 
 ### A blocchi di 8 pagine
 Le pagine vengono verificate in blocchi di 8 (`VERIFY_BLOCK_PAGES`). Per ogni blocco `page_subset` copia solo gli oggetti raggiungibili da quelle pagine (le altre restano come segnaposto vuoti: numeri di pagina e di oggetto invariati; del catalogo restano `/Pages` e `/OCProperties`). I documenti del blocco vengono costruiti, resi in parallelo (fino a 4 thread, 2 per pagine molto grandi) e liberati prima del blocco successivo. Il primo errore ferma i blocchi seguenti.
@@ -94,7 +94,7 @@ I rendering sono a **144 dpi** (scala ridotta per pagine oltre 40 megapixel).
 - **celle sparite o comparse**: da 16 celle, o dallo 0,5 % delle celle, fallisce;
 - **colore**: una maschera colorata su fondo neutro deve restare colorata (non stampata in nero).
 
-**Controllo 3 — Rimozioni fuori taglio.** Sulle pagine con rimozioni, l’originale com’è e l’originale atteso devono essere uguali dentro il formato di taglio ridotto di **1,5 pt**: 16 pixel che differiscono di oltre 48 livelli falliscono. La regola «80 % fuori dal taglio» non deve portarsi via inchiostro stampato.
+**Controllo 3 — Rimozioni fuori taglio.** Sulle pagine con rimozioni, l’originale com’è e l’originale atteso devono essere uguali dentro il formato di taglio ridotto di **1,5 pt**: 16 pixel che differiscono di oltre 48 livelli falliscono. Dalla 0.2.38 si tolgono solo le immagini interamente fuori dal taglio (tolleranza 1,5 pt), quindi il controllo è una rete di sicurezza: una rimozione non deve mai portarsi via inchiostro stampato.
 
 **1B inverso — Inchiostro diventato carta** (dopo 2B, così i guasti d’immagine restano classificati come tali): un nero pieno dell’atteso (vicinato 5×5 a luminanza ≤ 100) che diventa carta (≥ 245) viene guardato di nuovo a 1200 dpi. Fallisce da 16 pixel macchina di carta dentro il nero, oltre ai fori che il retino consente (+25 % dell’area piena).
 

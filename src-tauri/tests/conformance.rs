@@ -716,10 +716,10 @@ fn sheared_1bit_page_stays_untouched_byte_for_byte() {
     }
 }
 
-/// A real refusal through the whole job: page 2 has a 1-bit DeviceGray bitmap whose custom
-/// /Decode paints mid-gray ink `[0.45 1]`. Enabling DeviceGray normalizes black
-/// to full 100 % ink, so hayro detects the tonal shift on page 2 and blocks saving: no output
-/// PDF exists on disk, while the diagnostic TIFFs for page 2 are written in `_jbj_debug/`.
+/// Page 2 has a 1-bit DeviceGray bitmap whose /Decode paints mid-gray ink `[0.45 1]`: a tint,
+/// not black printed as black, so DeviceGray leaves its gray as it is and the job passes. Then
+/// a real refusal through the whole job (its new pixels inverted on purpose): no output PDF
+/// exists on disk, while the diagnostic TIFFs for page 2 are written in `_jbj_debug/`.
 #[test]
 fn refused_job_leaves_no_output_pdf() {
     let dir = TempDir::new("refused");
@@ -755,7 +755,28 @@ fn refused_job_leaves_no_output_pdf() {
     let before = std::fs::read(&input).expect("read input");
 
     let settings = Settings { debug: true, device_gray: true, ..e2e_settings(1200.0, 1200.0) };
-    let result = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {});
+    let ok_out = dir.path("ok").join("Processed_tint.pdf");
+    std::fs::create_dir_all(ok_out.parent().unwrap()).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: ok_out.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {})
+        .unwrap_or_else(|e| panic!("the tint must be left as it is: {e}"));
+    assert_eq!(sum.device_gray, 1, "only the black line art of page 1, not the tinted gray: {sum:?}");
+    let ok_doc = Document::load(&ok_out).unwrap();
+    let decodes: Vec<Vec<f32>> = ok_doc
+        .objects
+        .values()
+        .filter_map(|o| o.as_stream().ok())
+        .filter_map(|st| st.dict.get(b"Decode").ok()?.as_array().ok().map(|a| a.iter().filter_map(|v| v.as_float().ok()).collect()))
+        .collect();
+    assert!(decodes.contains(&vec![0.45, 1.0]), "the tint keeps its /Decode: {decodes:?}");
+    std::fs::remove_dir_all(dir.path("ok")).unwrap();
+
+    let result = jbj_lib::job::run_with_fault(
+        JobInput { input: input.clone(), output: output.clone(), settings: &settings },
+        jbj_lib::job::FaultAt { page: 2, fault: jbj_lib::job::Fault::InvertPixels },
+        &AtomicBool::new(false),
+        &Log::none(),
+        &|_| {},
+    );
     match result {
         Err(JobError::Failed(code, detail)) => {
             assert_eq!(code, "conformanceImage", "{code}: {detail}");
@@ -1050,10 +1071,12 @@ fn e2e_in_place_colour_change_is_verified() {
     }
 }
 
-/// An image 80 % in the bleed is removed as "outside the trim box", but its other 20 % prints
-/// solid black inside it: the removal would take printed ink with it, the job is refused.
+/// An image 80 % in the bleed whose other 20 % prints solid black inside the trim box is not a
+/// strip: it is kept (only images wholly outside the trim are removed) and the job passes.
+/// The refusal of a removal that takes printed ink is covered in `conform.rs`
+/// (`removal_with_ink_inside_the_trim_box_fails`).
 #[test]
-fn e2e_removal_with_ink_inside_the_trim_box_is_refused() {
+fn e2e_image_with_ink_inside_the_trim_box_is_kept() {
     let dir = TempDir::new("removed-ink");
     let input = write_pages(&dir, "striscia.pdf", |doc, pages, font| {
         let art = doc.add_object(gray_image_1bit(SIDE, pack(SIDE, 0, |x, y| manga_black(x, y, SIDE))));
@@ -1064,11 +1087,10 @@ fn e2e_removal_with_ink_inside_the_trim_box_is_refused() {
     });
     let output = dir.path("Processed_striscia.pdf");
     let s = e2e_settings(1200.0, 1200.0);
-    match run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}) {
-        Err(JobError::Failed(code, detail)) => assert_eq!(code, "conformanceRemoval", "{detail}"),
-        other => panic!("expected a removal refusal, got {other:?}"),
-    }
-    assert!(!output.exists(), "no output PDF after a refusal");
+    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {})
+        .unwrap_or_else(|e| panic!("job refused: {e}"));
+    assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (0, 2, 1), "{sum:?}");
+    assert!(output.exists());
 }
 
 // ───────────────────────────── 5. phase 2: shared-form shapes and strong black settings ─────────────────────────────

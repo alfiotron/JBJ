@@ -41,22 +41,22 @@ const EXTENDED: [&str; 13] = [
 ];
 
 #[derive(Clone, Copy)]
-struct Code {
-    bits: u32,
-    len: u32,
+pub(super) struct Code {
+    pub(super) bits: u32,
+    pub(super) len: u32,
 }
 
 fn code(s: &str) -> Code {
     Code { bits: u32::from_str_radix(s, 2).expect("binary code"), len: s.len() as u32 }
 }
 
-struct Tables {
-    white: Vec<Code>,
-    black: Vec<Code>,
-    extended: Vec<Code>,
+pub(super) struct Tables {
+    pub(super) white: Vec<Code>,
+    pub(super) black: Vec<Code>,
+    pub(super) extended: Vec<Code>,
 }
 
-fn tables() -> &'static Tables {
+pub(super) fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| Tables { white: WHITE.iter().map(|s| code(s)).collect(), black: BLACK.iter().map(|s| code(s)).collect(), extended: EXTENDED.iter().map(|s| code(s)).collect() })
 }

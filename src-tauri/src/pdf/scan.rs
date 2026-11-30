@@ -15,9 +15,11 @@ use std::collections::{HashMap, HashSet};
 /// Largest difference (dpi) between an image and the printer that needs no resample.
 pub const RESOLUTION_EPS: f64 = 0.01;
 const TRIMBOX_TOLERANCE_PT: f64 = 1.5;
-const MOSTLY_OUTSIDE_THRESHOLD: f64 = 0.80;
 /// Forms inside forms deeper than this are ignored (protects against loops).
 const MAX_FORM_DEPTH: usize = 24;
+/// Forms and patterns entered on one page (a form drawing a child 4 times, 12 levels deep,
+/// would be 16 million walks): beyond it the page is left untouched as unreadable.
+const MAX_FORM_VISITS: u32 = 100_000;
 
 /// What the scan needs from the settings and the chosen printer.
 #[derive(Clone, Debug)]
@@ -139,6 +141,10 @@ pub struct PlacedImage {
     pub resize_h: u32,
 
     pub ink_is_black: bool,
+    /// The blue-noise holes may go here: a stencil, or an image whose other colour is paper
+    /// (not a black-on-yellow palette, whose holes would print yellow).
+    #[serde(skip)]
+    pub holes_ok: bool,
     pub cs_safe_for_dg: bool,
     pub needs_resize: bool,
     /// Black-ink bitmap whose black is changed (holes and/or black level).
@@ -312,15 +318,23 @@ impl std::fmt::Display for ScanError {
             ScanError::Encrypted => write!(f, "encrypted"),
             ScanError::NoPages => write!(f, "no pages"),
             ScanError::Cancelled => write!(f, "cancelled"),
+            ScanError::UnreadablePage { page, detail } if is_too_large(detail) => write!(f, "tooLarge: {page}: {detail}"),
             ScanError::UnreadablePage { page, detail } => write!(f, "unreadablePage: {page}: {detail}"),
         }
     }
 }
 
-/// Loads a PDF from disk (refusing password-protected files).
+/// The error is a size over JBJ's limits ([`crate::memory`]), not damaged data.
+pub fn is_too_large(detail: &str) -> bool {
+    detail.contains("image too large") || detail.contains(super::content::TOO_LARGE)
+}
+
+/// Loads a PDF from disk, refusing every encrypted file: JBJ does not process them. lopdf
+/// decrypts a file whose user password is empty on its own and then drops `/Encrypt` from
+/// the trailer (`is_encrypted()` is false): `was_encrypted()` still tells.
 pub fn load(path: &std::path::Path) -> Result<Document, ScanError> {
     let doc = Document::load(path).map_err(|e| ScanError::Open(e.to_string()))?;
-    if doc.is_encrypted() {
+    if doc.is_encrypted() || doc.was_encrypted() {
         return Err(ScanError::Encrypted);
     }
     Ok(doc)
@@ -351,7 +365,11 @@ pub fn scan_cancellable(
             return Err(ScanError::Cancelled);
         }
         let mut w = PageWalker::new(doc, opts, number, page_id, &mut result);
+        w.cancel = Some(cancel);
         if let Err(detail) = w.run() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ScanError::Cancelled);
+            }
             return Err(ScanError::UnreadablePage { page: number, detail });
         }
         progress(number, total);
@@ -472,6 +490,17 @@ pub fn page_rotation(doc: &Document, page_id: ObjectId) -> Result<u16, String> {
     Ok(0)
 }
 
+/// The page's `/UserUnit` (not inherited), 1.0 when absent or invalid.
+pub fn page_user_unit(doc: &Document, page_id: ObjectId) -> f64 {
+    doc.get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"UserUnit").ok())
+        .map(|o| doc.dereference(o).map(|(_, x)| x).unwrap_or(o))
+        .and_then(|o| o.as_float().ok().map(f64::from).or_else(|| o.as_i64().ok().map(|v| v as f64)))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0)
+}
+
 /// PDFBox `getTrimBox`: TrimBox, else CropBox, else MediaBox — clipped to the MediaBox.
 pub fn trim_box(doc: &Document, page_id: ObjectId) -> Option<Rect> {
     let media = page_box(doc, page_id, b"MediaBox", true);
@@ -490,18 +519,11 @@ fn outside_trim(trim: &Rect, b: &Rect) -> bool {
         || b.min_y >= trim.max_y - TRIMBOX_TOLERANCE_PT
 }
 
-/// Java `isImageMostlyOutsideTrimBox` (≥ 80 % of the placed area outside the trim box).
-pub fn mostly_outside_trim(trim: Option<&Rect>, placed: &Rect) -> bool {
-    let Some(trim) = trim else { return false };
-    if outside_trim(trim, placed) {
-        return true;
-    }
-    let total = placed.area();
-    if total <= 0.0 {
-        return false;
-    }
-    let inside = placed.intersect(trim).area();
-    (total - inside) / total >= MOSTLY_OUTSIDE_THRESHOLD
+/// An image that may be dropped as a strip outside the trim box: its whole placed rectangle is
+/// outside (within the cutting tolerance). A partly inside image is always kept, whatever its
+/// share outside: the part inside may print (a clip path can show just that part).
+pub fn outside_trim_box(trim: Option<&Rect>, placed: &Rect) -> bool {
+    trim.is_some_and(|trim| outside_trim(trim, placed))
 }
 
 /// Round half-even to 3 decimals (Java `BigDecimal.setScale(3, HALF_EVEN)`).
@@ -579,6 +601,10 @@ struct Owner {
 }
 
 struct PageWalker<'a> {
+    /// Checked while entering forms and patterns (a page can take long), not only between pages.
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Forms and patterns entered on this page (see [`MAX_FORM_VISITS`]).
+    form_visits: u32,
     /// Set when the walk stopped on content it cannot read (see [`ScanResult::unreadable_pages`]).
     syntax_error: Option<String>,
     doc: &'a Document,
@@ -589,6 +615,8 @@ struct PageWalker<'a> {
     page_res_y: f64,
     trim: Option<Rect>,
     names: HashSet<String>,
+    /// Next suffix to try per base name (`unique_name` stays linear on pages with thousands of draws).
+    name_next: HashMap<String, u32>,
     occurrences: HashMap<String, u32>,
     owner_seq: u32,
     owners: Vec<Owner>,
@@ -646,6 +674,8 @@ fn inherit_parent_resources(doc: &Document, parent: &Dictionary, child: &mut Dic
 impl<'a> PageWalker<'a> {
     fn new(doc: &'a Document, opts: &'a ScanOptions, page: u32, page_id: ObjectId, out: &'a mut ScanResult) -> Self {
         Self {
+            cancel: None,
+            form_visits: 0,
             syntax_error: None,
             doc,
             opts,
@@ -655,6 +685,7 @@ impl<'a> PageWalker<'a> {
             page_res_y: opts.res_y,
             trim: trim_box(doc, page_id),
             names: HashSet::new(),
+            name_next: HashMap::new(),
             occurrences: HashMap::new(),
             owner_seq: 0,
             owners: Vec::new(),
@@ -675,6 +706,19 @@ impl<'a> PageWalker<'a> {
             page_special_bitmaps: 0,
             out,
         }
+    }
+
+    /// One more form or pattern entered: fails on cancel, or (as unreadable content) past
+    /// [`MAX_FORM_VISITS`].
+    fn enter_form(&mut self) -> Result<(), String> {
+        self.form_visits += 1;
+        if self.form_visits % 64 == 0 && self.cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
+        if self.form_visits > MAX_FORM_VISITS {
+            return Err(self.syntax(format!("more than {MAX_FORM_VISITS} forms / patterns drawn on one page")));
+        }
+        Ok(())
     }
 
     /// Records content the walk cannot read; the page is then left untouched (see [`Self::run`]).
@@ -765,6 +809,12 @@ impl<'a> PageWalker<'a> {
             self.page_res_x = self.opts.res_y;
             self.page_res_y = self.opts.res_x;
         }
+        // `/UserUnit` (ISO 32000-1 §14.11.2, PDF 1.6): one user-space unit is UserUnit/72 inch.
+        // The printer resolution is kept in pixels per 72 user units, so every measure made in
+        // user space (DPI check, target size, new placement, audit tolerances) stays exact.
+        let uu = page_user_unit(doc, self.page_id);
+        self.page_res_x *= uu;
+        self.page_res_y *= uu;
         let img_start = self.out.images.len();
 
         self.owners.push(Owner {
@@ -965,6 +1015,7 @@ impl<'a> PageWalker<'a> {
                 }
                 return Ok(());
             }
+            self.enter_form()?;
             if let Some(fid) = id {
                 self.page_form_ids.push(fid);
             }
@@ -1070,6 +1121,7 @@ impl<'a> PageWalker<'a> {
             self.out.untouched_forms.insert(pid);
             return Ok(());
         }
+        self.enter_form()?;
         self.page_form_ids.push(pid);
 
         let local = label.into_owned();
@@ -1353,11 +1405,15 @@ impl<'a> PageWalker<'a> {
         if self.names.insert(base.to_string()) {
             return base.to_string();
         }
-        let mut a = 1;
-        while !self.names.insert(format!("{base}_{a}")) {
-            a += 1;
+        // the suffixes below the counter are taken already: same names as trying from 1
+        let a = self.name_next.entry(base.to_string()).or_insert(1);
+        loop {
+            let name = format!("{base}_{a}");
+            *a += 1;
+            if self.names.insert(name.clone()) {
+                return name;
+            }
         }
-        format!("{base}_{a}")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1484,7 +1540,7 @@ impl<'a> PageWalker<'a> {
         let (correct, target_res_x, target_res_y) =
             target_image_dpi(res_x, res_y, rotation, self.page_res_x, self.page_res_y);
         // Never drop pattern images as "outside TrimBox": tiling patterns repeat across their whole painted path.
-        let should_remove = !in_pattern && opts.remove_outside_trim && mostly_outside_trim(self.trim.as_ref(), &Rect::placed(ctm));
+        let should_remove = !in_pattern && opts.remove_outside_trim && outside_trim_box(self.trim.as_ref(), &Rect::placed(ctm));
         let needs_resize = opts.enable_resize && !should_remove && !correct;
         let any_mask = !is_stencil && dict.get(b"Mask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null));
         // a bitmap whose stencil /Mask is its own ink (white transparent): processed like any
@@ -1500,18 +1556,26 @@ impl<'a> PageWalker<'a> {
             .map(|o| deref(doc, o))
             .and_then(|o| o.as_stream().ok())
             .is_some_and(|s| s.dict.has(b"Matte"));
-        let cs_safe_for_dg = !has_mask && !has_smask_matte && colorspace::safe_for_device_gray(cs.as_ref(), bitmap);
+        // a 1-bit palette becomes DeviceGray only when it is black on white (not black on yellow)
+        let palette_ok = !bitmap || is_stencil || cs.as_ref().is_none_or(|c| c.indexed.is_none() || colorspace::indexed_is_black_on_white(c, super::extract::decode_array(doc, dict)));
+        let cs_safe_for_dg = !has_mask && !has_smask_matte && palette_ok && colorspace::safe_for_device_gray(cs.as_ref(), bitmap);
+        // Holes, K value and DeviceGray are only for black printed as black (`Fill::is_black`,
+        // `colorspace::image_ink_is_black`): a mask or bitmap in any other colour (CMYK
+        // process, spot plate, DeviceN, palette, tint or rich black) is left as it is.
+        let decode = super::extract::decode_array(doc, dict);
         let ink_is_black = if is_stencil {
-            // a stencil prints the fill in force at its `Do`: only a black one gets the
-            // blue-noise holes or the K value. A white (paper) stencil over solid black would
-            // show the black through its holes (real book: a white mask knocking out a K 100
-            // block); a spot or coloured one is not the toner black the holes are for.
-            fill.is_black()
+            // a stencil prints the fill in force at its `Do`. A white (paper) stencil over solid
+            // black would show the black through its holes (real book: a white mask knocking out
+            // a K 100 block). In an uncolored tiling pattern the colour comes from whoever paints
+            // the pattern, unknown here: not black.
+            !uncolored_pattern && fill.is_black()
         } else if bitmap {
-            colorspace::bitmap_ink_is_black(cs.as_ref())
+            colorspace::image_ink_is_black(cs.as_ref(), decode)
         } else {
-            cs_safe_for_dg
+            cs_safe_for_dg && colorspace::image_ink_is_black(cs.as_ref(), decode)
         };
+        // the holes show the other colour of a palette: only on black over paper white
+        let holes_ok = is_stencil || cs.as_ref().is_none_or(|c| c.indexed.is_none() || colorspace::indexed_is_black_on_white(c, decode));
         let mut unsupported = if should_remove {
             None
         } else if ctm.has_shear() {
@@ -1541,14 +1605,14 @@ impl<'a> PageWalker<'a> {
                 Err(super::extract::ExtractError::Unsupported(u)) => {
                     unsupported = Some(u);
                 }
-                Err(super::extract::ExtractError::Damaged(e)) => {
+                Err(e @ (super::extract::ExtractError::Damaged(_) | super::extract::ExtractError::TooLarge(_))) => {
                     return Err(format!("image /{local}: {e}"));
                 }
             }
         }
         // Color operators (K rewrite / DeviceGray) are illegal inside uncolored tiling patterns (PaintType = 2).
-        let needs_black_change = !has_mask && (opts.lighten_solid_blacks || (!uncolored_pattern && opts.rewrite_black)) && !should_remove && (bitmap || opts.grayscale) && ink_is_black;
-        let stencil_or_image_black = if is_stencil { fill.is_black() } else { ink_is_black };
+        let needs_black_change = !has_mask && ((opts.lighten_solid_blacks && holes_ok) || (!uncolored_pattern && opts.rewrite_black)) && !should_remove && (bitmap || opts.grayscale) && ink_is_black;
+        let stencil_or_image_black = ink_is_black;
         let mut would_device_gray = !uncolored_pattern && opts.device_gray && !should_remove && cs_safe_for_dg && stencil_or_image_black;
         // a gray image keeps its tones only through the curve of its profile: without a
         // readable one, no DeviceGray (1-bit images only use the two ends of the curve)
@@ -1643,6 +1707,7 @@ impl<'a> PageWalker<'a> {
             resize_w: (inch_x * target_res_x).round().max(1.0) as u32,
             resize_h: (inch_y * target_res_y).round().max(1.0) as u32,
             ink_is_black,
+            holes_ok,
             cs_safe_for_dg,
             needs_resize,
             needs_black_change,
@@ -1789,6 +1854,68 @@ mod tests {
         let r = scan(&doc, &opts(1200.0), |_, _| {}).unwrap();
         assert_eq!(r.images[0].action, Action::Remove);
         assert_eq!(r.counts.remove, 1);
+    }
+
+    #[test]
+    fn exploding_nested_forms_leave_the_page_untouched_and_honour_cancel() {
+        // each form draws the next one 4 times, 12 levels: 4^12 ≈ 16 million walks
+        let mut doc = Document::with_version("1.5");
+        let im = image(&mut doc, 100, 100, 1, "DeviceGray", Dictionary::new());
+        let mut child = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                          "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => im } } },
+            b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        for _ in 0..12 {
+            child = doc.add_object(Stream::new(
+                dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                              "Resources" => dictionary! { "XObject" => dictionary! { "F" => child } } },
+                b"/F Do /F Do /F Do /F Do".to_vec(),
+            ));
+        }
+        page_doc("q 1 0 0 1 100 100 cm /Top Do Q", vec![("Top", child)], &mut doc);
+        let t = std::time::Instant::now();
+        let r = scan(&doc, &opts(1200.0), |_, _| {}).unwrap();
+        assert_eq!(r.unreadable_pages, vec![1]);
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+        // a Stop while walking the page is honoured inside it (checked every 64 forms)
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            scan_cancellable(&doc, &opts(1200.0), &cancel, |_, _| {})
+        });
+        // either stopped inside the page, or the page was over before the Stop
+        assert!(matches!(r, Err(ScanError::Cancelled)) || r.is_ok_and(|r| r.unreadable_pages == vec![1]));
+    }
+
+    #[test]
+    fn user_unit_scales_the_measured_resolution() {
+        // 1200 px over 72 units: 1200 dpi with UserUnit 1, 600 dpi with UserUnit 2
+        let mut doc = Document::with_version("1.6");
+        let im = image(&mut doc, 1200, 1200, 1, "DeviceGray", Dictionary::new());
+        let page = page_doc("q 72 0 0 72 100 100 cm /Im1 Do Q", vec![("Im1", im)], &mut doc);
+        let r = scan(&doc, &opts(1200.0), |_, _| {}).unwrap();
+        assert_eq!(r.already_ok, 1);
+        doc.get_object_mut(page).unwrap().as_dict_mut().unwrap().set("UserUnit", 2);
+        let r = scan(&doc, &opts(1200.0), |_, _| {}).unwrap();
+        assert_eq!(r.images.len(), 1);
+        // 2 inches at 1200 dpi
+        assert_eq!((r.images[0].resize_w, r.images[0].resize_h), (2400, 2400));
+        assert_eq!((r.images[0].page_res_x, r.images[0].page_res_y), (2400.0, 2400.0));
+    }
+
+    #[test]
+    fn clipped_image_mostly_in_the_bleed_is_kept() {
+        let mut doc = Document::with_version("1.5");
+        let im = image(&mut doc, 100, 100, 1, "DeviceGray", Dictionary::new());
+        // x 0..100 with the trim from x 10: 90 % in the bleed, but the clip shows only x 10..20
+        page_doc("q 10 300 10 100 re W n 100 0 0 100 0 300 cm /Im1 Do Q", vec![("Im1", im)], &mut doc);
+        let r = scan(&doc, &opts(1200.0), |_, _| {}).unwrap();
+        assert_ne!(r.images[0].action, Action::Remove);
+        assert_eq!(r.counts.remove, 0);
     }
 
     #[test]
@@ -1970,13 +2097,15 @@ mod tests {
     }
 
     #[test]
-    fn mostly_outside_threshold() {
+    fn only_wholly_outside_images_are_strips() {
         let trim = Rect::from_corners(0.0, 0.0, 100.0, 100.0);
-        // 85 % outside
-        assert!(mostly_outside_trim(Some(&trim), &Rect::from_corners(85.0, 0.0, 185.0, 100.0)));
-        // 50 % outside
-        assert!(!mostly_outside_trim(Some(&trim), &Rect::from_corners(50.0, 0.0, 150.0, 100.0)));
-        assert!(!mostly_outside_trim(None, &Rect::from_corners(500.0, 0.0, 600.0, 100.0)));
+        // wholly outside, also when touching the trim within the cutting tolerance
+        assert!(outside_trim_box(Some(&trim), &Rect::from_corners(100.0, 0.0, 200.0, 100.0)));
+        assert!(outside_trim_box(Some(&trim), &Rect::from_corners(-80.0, 0.0, 1.0, 100.0)));
+        // 95 % outside: the 5 % inside may print (e.g. a big scan clipped to a small frame)
+        assert!(!outside_trim_box(Some(&trim), &Rect::from_corners(95.0, 0.0, 195.0, 100.0)));
+        assert!(!outside_trim_box(Some(&trim), &Rect::from_corners(50.0, 0.0, 150.0, 100.0)));
+        assert!(!outside_trim_box(None, &Rect::from_corners(500.0, 0.0, 600.0, 100.0)));
     }
 
     #[test]

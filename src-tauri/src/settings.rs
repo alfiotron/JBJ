@@ -126,7 +126,7 @@ impl Default for Settings {
             last_path: String::new(),
             recent_files: Vec::new(),
             enable_resize: true,
-            enable_remove_strips: true,
+            enable_remove_strips: false,
             grayscale: false,
             adaptive_downscale: true,
             black_lift: 0.0,
@@ -306,10 +306,22 @@ impl Settings {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp: PathBuf = path.with_extension("json.tmp");
+        // a name of its own per save (two saves never share it), on disk before the rename
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp: PathBuf = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, path)
+        let written = (|| {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
 
     /// Applies a partial update (only the keys present in `patch`), then sanitizes.
@@ -371,7 +383,7 @@ mod tests {
         // the first printer, "generale 1200 dpi", is selected by default
         assert_eq!(s.selected_printer, 0);
         assert_eq!(s.printers[0], Printer::new("generale 1200 dpi", 1200.0, 1200.0));
-        assert!(s.enable_resize && s.enable_remove_strips && s.adaptive_downscale);
+        assert!(s.enable_resize && !s.enable_remove_strips && s.adaptive_downscale, "strip removal is opt-in");
         assert!(!s.lighten_solid_blacks && !s.device_gray && !s.debug);
         assert_eq!(s.black_coverage, 0.85);
         assert_eq!(s.solid_black_threshold, 20);
@@ -391,6 +403,30 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_saves_never_fail_or_mix() {
+        let path = temp_file("concurrent");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = Settings { selected_printer: i % 3, ..Settings::default() };
+                    for _ in 0..20 {
+                        s.save(&path).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // a whole, valid file from one of the writers
+        assert!(Settings::load(&path).selected_printer < 3);
+        let dir = path.parent().unwrap();
+        let stem = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!std::fs::read_dir(dir).unwrap().any(|e| { let n = e.unwrap().file_name().to_string_lossy().into_owned(); n.starts_with(&stem) && n.ends_with(".tmp") }));
+    }
+
+    #[test]
     fn save_and_load_round_trip() {
         let path = temp_file("roundtrip");
         let mut s = Settings::default();
@@ -403,7 +439,9 @@ mod tests {
         assert_eq!(Settings::load(&path), s);
         assert!(Settings::load(&path).conformance_check);
         assert_eq!(serde_json::to_value(&s).unwrap()["conformanceCheck"], json!(true));
-        assert!(!path.with_extension("json.tmp").exists());
+        let dir = path.parent().unwrap();
+        let stem = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!std::fs::read_dir(dir).unwrap().any(|e| { let n = e.unwrap().file_name().to_string_lossy().into_owned(); n.starts_with(&stem) && n.ends_with(".tmp") }), "temporary file left");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

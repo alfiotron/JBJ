@@ -311,6 +311,12 @@ impl Quantizer {
     }
 }
 
+/// True when the ratios `sx`, `sy` are inside the numeric range of the filter ([`resample`]
+/// refuses the others and the default engine takes over).
+pub fn supports(sx: f64, sy: f64) -> bool {
+    parameters(sx, sy).is_ok() && fix(sy) > 0
+}
+
 /// Resamples a packed 1-bit image (`ink`: 1 = black, rows of ⌈sw/8⌉ bytes, padding bits 0)
 /// with source/output ratios `sx`, `sy` to `dw × dh`. Returns packed rows of ⌈dw/8⌉ bytes
 /// with 1 = white (padding bits white).

@@ -1,6 +1,7 @@
 //! The Rust resampler must give exactly the same bitmap as the original Java `MangaResize`.
 //! Reference outputs (`tests/fixtures/resize/java_*.tif`) were produced by the Java code itself
-//! (see `scripts/golden-java.sh`); this test needs no Java to run.
+//! (see `scripts/golden-java.sh`); this test needs no Java to run. Since JBJ is independent from
+//! the Java, a reference changed on purpose is regenerated from JBJ itself (noted in `cases.txt`).
 
 use jbj_lib::imaging::resize::{resize, Algorithm, DitherMode, Params};
 use jbj_lib::imaging::tiff::read_file;

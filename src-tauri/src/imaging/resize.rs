@@ -526,6 +526,11 @@ fn rotate_bicubic(src: &[u16], w: usize, h: usize, degrees: f64) -> (Vec<u16>, u
     let (cos_i, sin_i) = ((-rad).cos(), (-rad).sin());
     let (wi, hi) = (w as i64, h as i64);
 
+    // Outside the source the nearest edge pixel is repeated, for a band of EDGE_BAND pixels,
+    // not blended with paper: the replaced draw is clipped to the original rectangle
+    // (`write::EditKind::Replace::clip_to_source`), so the edges stay as solid as in the
+    // original right up to the clip, and the band never shows. Beyond it: paper.
+    const EDGE_BAND: f64 = 3.0;
     let mut dst = vec![u16::MAX; nw * nh]; // paper
     dst.par_chunks_mut(nw).enumerate().for_each(|(dy, out)| {
         let yr = dy as f64 - cyd;
@@ -535,7 +540,8 @@ fn rotate_bicubic(src: &[u16], w: usize, h: usize, degrees: f64) -> (Vec<u16>, u
             let xr = dx as f64 - cxd;
             let sx = cos_i * xr - sin_i * yr + cxs;
             let sy = sin_i * xr + cos_i * yr + cys;
-            if sx < -1.5 || sx >= w as f64 + 0.5 || sy < -1.5 || sy >= h as f64 + 0.5 {
+            // pixel centres are at integer coordinates: the source covers −0.5 .. w − 0.5
+            if sx < -0.5 - EDGE_BAND || sx >= w as f64 - 0.5 + EDGE_BAND || sy < -0.5 - EDGE_BAND || sy >= h as f64 - 0.5 + EDGE_BAND {
                 continue;
             }
             let ix = sx.floor() as i64;
@@ -558,7 +564,7 @@ fn rotate_bicubic(src: &[u16], w: usize, h: usize, degrees: f64) -> (Vec<u16>, u
                 for jx in -1i64..=2 {
                     let wgt = wyv * wx[(jx + 1) as usize];
                     let px = ix + jx;
-                    let sv = if px >= 0 && px < wi && py >= 0 && py < hi { s2f(src[(py * wi + px) as usize]) } else { 1.0 };
+                    let sv = s2f(src[(py.clamp(0, hi - 1) * wi + px.clamp(0, wi - 1)) as usize]);
                     val += sv * wgt;
                     ws += wgt;
                 }

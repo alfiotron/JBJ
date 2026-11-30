@@ -21,6 +21,11 @@ use std::path::{Path, PathBuf};
 pub struct OriginalIndex {
     skeleton: Document,
     path: PathBuf,
+    /// The file as indexed, kept open: replaced on disk (saved under the same name, which writes a
+    /// new file), it still reads the indexed bytes.
+    file: std::sync::Mutex<File>,
+    /// Length and modification time when indexed: an overwrite in place is caught by [`Self::fill`].
+    stamp: (u64, Option<std::time::SystemTime>),
     /// Stream object → (offset, length) of its bytes in the file.
     spans: HashMap<ObjectId, (u64, usize)>,
 }
@@ -33,7 +38,9 @@ impl OriginalIndex {
             return Err("encrypted document".into());
         }
         let mut file = File::open(path).map_err(|e| e.to_string())?;
-        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let file_len = meta.len();
+        let stamp = (file_len, meta.modified().ok());
         let mut skeleton = Document::with_version(doc.version.clone());
         skeleton.trailer = doc.trailer.clone();
         skeleton.max_id = doc.max_id;
@@ -72,7 +79,7 @@ impl OriginalIndex {
             }
             spans.insert(id, (pos, st.content.len()));
         }
-        Ok(Self { skeleton, path: path.to_owned(), spans })
+        Ok(Self { skeleton, path: path.to_owned(), file: std::sync::Mutex::new(file), stamp, spans })
     }
 
     /// The original without stream contents: page tree, dictionaries, everything but bytes.
@@ -81,10 +88,21 @@ impl OriginalIndex {
     }
 
     /// Reads from the file the contents of the (emptied) streams of `doc`, a subset built from
-    /// [`Self::skeleton`]. The file must still be the one indexed: its length is checked and a
-    /// changed file fails (the check then stops the job, it never compares against other bytes).
+    /// [`Self::skeleton`]. The bytes come from the file kept open since [`Self::build`]; its
+    /// length and modification time must still be those indexed, before and after reading, so
+    /// a file overwritten in place fails (the check then stops the job, it never compares
+    /// against other bytes). A file replaced under the same name is not read at all.
     pub fn fill(&self, doc: &mut Document) -> Result<(), String> {
-        let mut file = File::open(&self.path).map_err(|e| format!("original: {e}"))?;
+        let mut guard = self.file.lock().map_err(|_| "original: file lock poisoned".to_string())?;
+        let file: &mut File = &mut guard;
+        let unchanged = |file: &File| -> Result<(), String> {
+            let meta = file.metadata().map_err(|e| format!("original: {e}"))?;
+            if (meta.len(), meta.modified().ok()) != self.stamp {
+                return Err(format!("original changed on disk while processing: {}", self.path.display()));
+            }
+            Ok(())
+        };
+        unchanged(file)?;
         let mut wanted: Vec<(u64, usize, ObjectId)> = doc
             .objects
             .iter()
@@ -102,7 +120,7 @@ impl OriginalIndex {
                 st.content = content;
             }
         }
-        Ok(())
+        unchanged(file)
     }
 }
 
@@ -180,6 +198,29 @@ mod tests {
             st.content = vec![0xFF, 0xFF];
         }
         assert!(OriginalIndex::build(&changed, &path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_file_changed_after_indexing_is_never_read_as_the_original() {
+        let path = std::env::temp_dir().join(format!("jbj-original-changed-{}.pdf", std::process::id()));
+        sample(&path);
+        let doc = Document::load(&path).unwrap();
+        let idx = OriginalIndex::build(&doc, &path).unwrap();
+        // overwritten in place, same length, another modification time
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(2).position(|w| w == [0xAA, 0x55]).unwrap();
+        bytes[at] = 0xFF;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        }
+        let mut copy = idx.skeleton().clone();
+        let e = idx.fill(&mut copy).unwrap_err();
+        assert!(e.contains("changed on disk"), "{e}");
         let _ = std::fs::remove_file(&path);
     }
 }

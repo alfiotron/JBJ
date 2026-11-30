@@ -79,6 +79,7 @@ function errorText(code: string): string {
     const pageNum = Number(pageRaw);
     return t("err.unreadablePage", { page: Number.isFinite(pageNum) && pageNum > 0 ? fmt(pageNum) : pageRaw });
   }
+  if (code.startsWith("tooLarge:")) return tooLargeText(code.slice("tooLarge:".length));
   return t("err.open");
 }
 
@@ -201,6 +202,12 @@ function fmtSize(bytes: number): string {
   return `${fmt(Math.max(0.1, bytes / 1_048_576), 1)} MB`;
 }
 
+/** "page 3 image Im0: …" (job) or "3: …" (scan): the page, when there is one. */
+function tooLargeText(detail: string): string {
+  const m = detail.match(/\bpage\s+(\d+)\b/) ?? detail.trim().match(/^(\d+)\s*:/);
+  return m ? t("err.job.tooLargePage", { page: fmt(Number(m[1])) }) : t("err.job.tooLarge");
+}
+
 function jobErrorText(e: string): string {
   const colon = e.indexOf(":");
   const code = colon >= 0 ? e.slice(0, colon) : e;
@@ -214,6 +221,7 @@ function jobErrorText(e: string): string {
     const pageNum = Number(pageRaw);
     return t("err.job.unreadablePage", { page: Number.isFinite(pageNum) && pageNum > 0 ? fmt(pageNum) : pageRaw });
   }
+  if (code === "tooLarge") return tooLargeText(detail);
   if (code === "image") {
     const m = detail.match(/\bpage\s+(\d+)\b/);
     if (m) return t("err.job.imagePage", { page: fmt(Number(m[1])) });
@@ -330,6 +338,10 @@ function settingLabel(key: string): string {
   return id ? t(id).replace(/:$/, "") : key;
 }
 
+/** Id of the job being started or running: a Stop pressed before the core registers it still counts. */
+let jobId = 0;
+let jobSeq = Date.now();
+
 async function start() {
   if (!doc?.analysis || status === "running" || status === "analyzing" || !hasWork() || starting) return;
   const startDoc = doc;
@@ -351,6 +363,7 @@ async function start() {
   if (!out || doc !== startDoc) return;
   // the dialogs above are awaited: the state may have changed meanwhile
   if ((status as Status) === "running" || !startDoc.analysis) return;
+  jobId = ++jobSeq;
   status = "running";
   stopping = false;
   summary = null;
@@ -364,7 +377,7 @@ async function start() {
   let unlisten: (() => void) | undefined;
   try {
     unlisten = await listen<JobProgress>("job-progress", ({ payload }) => onJobProgress(payload));
-    summary = await invoke<JobSummary>("start_job", { path: startDoc.path, output: out });
+    summary = await invoke<JobSummary>("start_job", { path: startDoc.path, output: out, jobId });
     status = "done";
     progress = 100;
   } catch (e) {
@@ -444,7 +457,7 @@ function stop() {
   if (status !== "running" || stopping) return;
   stopping = true;
   if (inTauri) {
-    void invoke("cancel_job").catch(() => {
+    void invoke("cancel_job", { jobId }).catch(() => {
       stopping = false;
       render();
       showBannerError("err.stop");

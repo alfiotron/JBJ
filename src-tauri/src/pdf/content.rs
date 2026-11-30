@@ -97,9 +97,53 @@ fn resolve_deep(doc: &Document, obj: &Object, depth: u8) -> Object {
     }
 }
 
+/// Start of the error of a decoded stream over its size limit (see [`stream_bytes_capped`]).
+pub const TOO_LARGE: &str = "decoded stream larger than";
+
+/// How a stream over its size limit is handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cap {
+    /// Fail with [`TOO_LARGE`] (page content, forms: every byte counts).
+    Fail,
+    /// Keep the first bytes only (image samples: what follows the last row is never read).
+    Truncate,
+}
+
 /// Decodes `stream`, failing loudly on missing/corrupt compressed payloads instead of
-/// falling back to raw compressed bytes or silent partial output.
+/// falling back to raw compressed bytes or silent partial output. At most
+/// [`crate::memory::MAX_STREAM_BYTES`] decoded bytes.
 pub fn stream_bytes(doc: &Document, stream: &Stream) -> Result<Vec<u8>, String> {
+    stream_bytes_capped(doc, stream, crate::memory::MAX_STREAM_BYTES, Cap::Fail)
+}
+
+/// Inflates zlib `data`, reading at most `limit` + 1 bytes (a decompression bomb never expands
+/// beyond that).
+fn inflate_capped(data: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(data)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("corrupt FlateDecode stream: {e}"))?;
+    Ok(out)
+}
+
+fn too_large(limit: u64) -> String {
+    format!("{TOO_LARGE} {} MB", limit.div_ceil(1 << 20))
+}
+
+/// Like [`stream_bytes`], with at most `limit` decoded bytes: over it, `cap` says whether the
+/// stream fails or is cut. Plain Flate is inflated only up to the limit; other filters are
+/// checked after lopdf decodes them (a Flate first stage is inflated up to the hard limit first).
+pub fn stream_bytes_capped(doc: &Document, stream: &Stream, limit: u64, cap: Cap) -> Result<Vec<u8>, String> {
+    let fit = |mut v: Vec<u8>| -> Result<Vec<u8>, String> {
+        if v.len() as u64 > limit {
+            match cap {
+                Cap::Fail => return Err(too_large(limit)),
+                Cap::Truncate => v.truncate(limit as usize),
+            }
+        }
+        Ok(v)
+    };
     let filter_obj = stream.dict.get(b"Filter").ok().map(|o| deref(doc, o));
     let filters: Vec<&[u8]> = match filter_obj {
         None | Some(Object::Null) => return Ok(stream.content.clone()),
@@ -133,19 +177,27 @@ pub fn stream_bytes(doc: &Document, stream: &Stream) -> Result<Vec<u8>, String> 
     // Check plain FlateDecode directly because lopdf::Stream::decompress_zlib swallows
     // zlib/Adler errors into log warnings and returns Ok with partial/empty bytes.
     if filters.len() == 1 && matches!(filters[0], b"FlateDecode" | b"Fl") {
-        let mut out = Vec::new();
-        flate2::read::ZlibDecoder::new(stream.content.as_slice())
-            .read_to_end(&mut out)
-            .map_err(|e| format!("corrupt FlateDecode stream: {e}"))?;
         let predictor = dp0.and_then(|d| d.get(b"Predictor").ok()).and_then(|o| o.as_i64().ok()).unwrap_or(1);
         if predictor <= 1 {
-            return Ok(out);
+            return fit(inflate_capped(&stream.content, limit)?);
+        }
+        // lopdf applies the predictor on its own full inflate: bound that first
+        let hard = crate::memory::MAX_STREAM_BYTES.max(limit.saturating_add(limit / 8));
+        if inflate_capped(&stream.content, hard)?.len() as u64 > hard {
+            return Err(too_large(hard));
         }
         let mut cloned = stream.clone();
         cloned.dict.set("Filter", Object::Name(filters[0].to_vec()));
         cloned.dict.remove(b"DP");
         cloned.dict.set("DecodeParms", Object::Dictionary(dp0.expect("predictor > 1 requires dict").clone()));
-        return cloned.decompressed_content().map_err(|e| format!("corrupt stream: {e}"));
+        return fit(cloned.decompressed_content().map_err(|e| format!("corrupt stream: {e}"))?);
+    }
+    // a chain starting with Flate: its first stage is bounded before lopdf decodes it all
+    if matches!(filters.first(), Some(&(b"FlateDecode" | b"Fl"))) {
+        let hard = crate::memory::MAX_STREAM_BYTES.max(limit.saturating_add(limit / 8));
+        if inflate_capped(&stream.content, hard)?.len() as u64 > hard {
+            return Err(too_large(hard));
+        }
     }
 
     let needs_norm = matches!(stream.dict.get(b"Filter"), Ok(Object::Reference(_)) | Ok(Object::Array(_)))
@@ -160,10 +212,10 @@ pub fn stream_bytes(doc: &Document, stream: &Stream) -> Result<Vec<u8>, String> 
         if let Some(dp) = dp_resolved {
             cloned.dict.set("DecodeParms", dp);
         }
-        return cloned.decompressed_content().map_err(|e| format!("corrupt stream: {e}"));
+        return fit(cloned.decompressed_content().map_err(|e| format!("corrupt stream: {e}"))?);
     }
 
-    stream.decompressed_content().map_err(|e| format!("corrupt stream: {e}"))
+    fit(stream.decompressed_content().map_err(|e| format!("corrupt stream: {e}"))?)
 }
 
 /// Reads and concatenates every content stream of `page_id`, failing if any entry is
@@ -1160,6 +1212,18 @@ mod tests {
     use flate2::{write::ZlibEncoder, Compression};
     use lopdf::dictionary;
     use std::io::Write;
+
+    #[test]
+    fn decoded_stream_over_the_limit_fails_or_is_cut() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b' '; 4 << 20]).unwrap();
+        let st = Stream::new(dictionary! { "Filter" => "FlateDecode" }, enc.finish().unwrap());
+        let doc = Document::with_version("1.5");
+        let e = stream_bytes_capped(&doc, &st, 1 << 20, Cap::Fail).unwrap_err();
+        assert!(e.starts_with(TOO_LARGE), "{e}");
+        assert_eq!(stream_bytes_capped(&doc, &st, 1 << 20, Cap::Truncate).unwrap().len(), 1 << 20);
+        assert_eq!(stream_bytes(&doc, &st).unwrap().len(), 4 << 20);
+    }
 
     fn names(c: &[u8]) -> Vec<Vec<u8>> {
         ops(c)

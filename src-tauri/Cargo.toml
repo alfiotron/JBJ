@@ -1,6 +1,6 @@
 [package]
 name = "jbj"
-version = "0.2.37"
+version = "0.2.42"
 description = "JBJ — PDF bitmap resampler"
 edition = "2021"
 rust-version = "1.92"
@@ -29,7 +29,7 @@ hayro = { version = "0.9", features = ["embed-fonts"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [lints.clippy]
 # rust-version 1.92 (needed by hayro) turns on this lint for code written against the old

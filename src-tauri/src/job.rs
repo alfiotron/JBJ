@@ -85,6 +85,7 @@ pub enum JobError {
     Cancelled,
     /// Short code + detail: "encrypted", "noPages", "open", "unreadablePage", "image",
     /// "rewrite", "write", "sameFile", "noSpace" (detail: "<bytes needed> <bytes free>"),
+    /// "tooLarge" (detail: "page <n> image <name>: <what>"),
     /// "conformanceOverlay" / "conformanceImage" (detail: "<page>: <what>"), "conformanceInternal".
     Failed(&'static str, String),
 }
@@ -144,6 +145,8 @@ enum ProcessImageError {
     Cancelled,
     Unsupported(String),
     Failed(String),
+    /// Declared size beyond what JBJ accepts (see [`crate::memory`]).
+    TooLarge(String),
 }
 
 enum WorkerItem {
@@ -269,7 +272,9 @@ enum OwnerItem {
     Remove,
     Replace(Box<Processed>),
     Fill(FillChange),
-    SwapXObject { main: Stream, img_color: ImageColor },
+    /// Draw a colour variant of a shared image instead: `variant` indexes the job's colour
+    /// variants, each written once and referenced by every draw that uses it.
+    SwapXObject { variant: usize, img_color: ImageColor },
 }
 
 enum OwnerEntry {
@@ -320,7 +325,7 @@ fn image_action_sig(img: &PlacedImage, s: &Settings, has_mask: bool) -> Option<I
     if img.page_untouched || img.unsupported.is_some() {
         return None;
     }
-    let holes = has_mask && s.lighten_solid_blacks && s.black_coverage < 1.0 && img.needs_black_change;
+    let holes = has_mask && s.lighten_solid_blacks && s.black_coverage < 1.0 && img.needs_black_change && img.holes_ok;
     let recolor_gray_mask = !img.bitmap && s.rewrite_black && s.mask_black_level < 0.99 && img.needs_black_change;
     let active_overprint = !img.bitmap && img.active_overprint;
     let (img_color, fill) = color_plan(img, s);
@@ -593,7 +598,11 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     let printer = &s.printers[s.selected_printer];
     // free space: require at least a small margin upfront; exact size is checked before saving
     let out_dir = job.output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    check_space(out_dir, 4 << 20)?;
+    // the output is about as large as the input (the exact estimate comes before the save):
+    // a full disk is found now, not after all the work
+    let input_len = std::fs::metadata(&job.input).map(|m| m.len()).unwrap_or(0);
+    let output_need = input_len + input_len / 10 + (4 << 20);
+    check_space(out_dir, output_need)?;
     log.line(&format!(
         "JOB start  {}  → {}  printer «{}» {}×{} dpi  algorithm {} dithering {} debug {}",
         job.input.display(),
@@ -612,7 +621,9 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         scan::ScanError::Encrypted => JobError::Failed("encrypted", String::new()),
         scan::ScanError::NoPages => JobError::Failed("noPages", String::new()),
         scan::ScanError::Open(d) => JobError::Failed("open", d),
-        scan::ScanError::UnreadablePage { page, detail } => JobError::Failed("unreadablePage", format!("{page}: {detail}")),
+        scan::ScanError::UnreadablePage { page, detail } => {
+            JobError::Failed(if scan::is_too_large(&detail) { "tooLarge" } else { "unreadablePage" }, format!("{page}: {detail}"))
+        }
         scan::ScanError::Cancelled => JobError::Cancelled,
     })?;
     check()?;
@@ -637,7 +648,9 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     })
     .map_err(|e| match e {
         scan::ScanError::Cancelled => JobError::Cancelled,
-        scan::ScanError::UnreadablePage { page, detail } => JobError::Failed("unreadablePage", format!("{page}: {detail}")),
+        scan::ScanError::UnreadablePage { page, detail } => {
+            JobError::Failed(if scan::is_too_large(&detail) { "tooLarge" } else { "unreadablePage" }, format!("{page}: {detail}"))
+        }
         other => JobError::Failed("open", other.to_string()),
     })?;
     check()?;
@@ -699,7 +712,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         log.line("note: source PDF contains a digital signature (processed copy will be unsigned)");
     }
     let coverage = s.black_coverage;
-    let wants_holes = |img: &PlacedImage| !img.page_untouched && s.lighten_solid_blacks && coverage < 1.0 && img.needs_black_change;
+    let wants_holes = |img: &PlacedImage| !img.page_untouched && s.lighten_solid_blacks && coverage < 1.0 && img.needs_black_change && img.holes_ok;
     let same_dpi = (printer.x - printer.y).abs() <= 1e-6;
     let need_normal_mask = result
         .images
@@ -791,10 +804,10 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             .get_object(oid)
             .and_then(|o| o.as_stream())
             .map_err(|e| JobError::Failed("image", format!("page {page} image {name}: {e}")))?;
-        if let Err(extract::ExtractError::Damaged(e)) =
-            extract::verify_image_stream(&doc, st, is_bitmap, is_stencil, resolved_cs.as_ref(), color_resources.as_ref())
-        {
-            return Err(JobError::Failed("image", format!("page {page} image {name}: {e}")));
+        match extract::verify_image_stream(&doc, st, is_bitmap, is_stencil, resolved_cs.as_ref(), color_resources.as_ref()) {
+            Err(extract::ExtractError::Damaged(e)) => return Err(JobError::Failed("image", format!("page {page} image {name}: {e}"))),
+            Err(e @ extract::ExtractError::TooLarge(_)) => return Err(JobError::Failed("tooLarge", format!("page {page} image {name}: {e}"))),
+            _ => {}
         }
     }
 
@@ -809,6 +822,21 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         None
     };
 
+    // Debug files (input / output TIFFs, grayscale residues) next to the output, before any work
+    if debug {
+        let debug_bytes: u64 = work
+            .iter()
+            .map(|w| {
+                let img = &images[w.index];
+                let packed = |x: u32, y: u32| u64::from(x).div_ceil(8) * u64::from(y);
+                let (dw, dh) = if w.resize { (img.resize_w, img.resize_h) } else { (img.pixel_width, img.pixel_height) };
+                let gray = if img.bitmap { 0 } else { u64::from(img.pixel_width) * u64::from(img.pixel_height) * 2 };
+                packed(img.pixel_width, img.pixel_height) + packed(dw, dh) + gray + 4096
+            })
+            .sum();
+        check_space(out_dir, output_need + debug_bytes)?;
+    }
+
     // ── 2. resample / lighten (parallel, memory-bounded batches, fail-fast) ──
     let total = work.len();
     let finished = AtomicUsize::new(0);
@@ -818,35 +846,40 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     let doc_ref = &doc;
     let mask_ref = mask.as_ref();
     let rot_mask_ref = rotated_mask.as_ref();
-    let effective_pixels = |w: &Work| -> u64 {
-        let img = &images[w.index];
-        let raw_px = if w.resize { u64::from(img.resize_w) * u64::from(img.resize_h) } else { u64::from(img.pixel_width) * u64::from(img.pixel_height) };
-        if w.resize && s.algorithm == "copydot" && img.rotation.abs() <= 0.001 && !w.holes && img.bitmap {
-            raw_px / 8
-        } else {
-            raw_px
-        }
-    };
+    // Memory: each image's peak need is estimated from the sizes the scan measured, before any
+    // pixel is decoded. One image over the budget stops the job with a message (instead of a
+    // failed allocation, which aborts the app); the images resampled together stay within it.
+    let budget = crate::memory::engine_budget();
+    let needs: Vec<u64> = work.iter().map(|w| work_bytes(&images[w.index], w, s)).collect();
+    if let Some((i, &need)) = needs.iter().enumerate().find(|&(_, &n)| n > budget) {
+        let img = &images[work[i].index];
+        return Err(JobError::Failed(
+            "tooLarge",
+            format!(
+                "page {} image {}: {}×{} → {}×{} px needs about {} MB, {} MB available",
+                img.page,
+                img.object_name,
+                img.pixel_width,
+                img.pixel_height,
+                img.resize_w,
+                img.resize_h,
+                need >> 20,
+                budget >> 20
+            ),
+        ));
+    }
+    log.detail(&format!("memory: engine budget {} MB, largest image {} MB", budget >> 20, needs.iter().max().copied().unwrap_or(0) >> 20));
     let mut worker_items: Vec<WorkerItem> = Vec::with_capacity(total);
     let mut pos = 0;
     while pos < work.len() {
         check()?;
-        let px0 = effective_pixels(&work[pos]);
-        let end = if px0 > 60_000_000 {
-            pos + 1
-        } else if px0 > 20_000_000 {
-            let mut e = pos + 1;
-            while e < work.len() && e - pos < 2 && effective_pixels(&work[e]) <= 60_000_000 {
-                e += 1;
-            }
-            e
-        } else {
-            let mut e = pos + 1;
-            while e < work.len() && e - pos < 16 && effective_pixels(&work[e]) <= 20_000_000 {
-                e += 1;
-            }
-            e
-        };
+        // up to 16 images per batch, together within the budget (all may run at once)
+        let mut end = pos + 1;
+        let mut sum = needs[pos];
+        while end < work.len() && end - pos < 16 && sum + needs[end] <= budget {
+            sum += needs[end];
+            end += 1;
+        }
         let chunk_items: Vec<WorkerItem> = pool.install(|| {
             work[pos..end]
                 .par_iter()
@@ -862,6 +895,9 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                         Ok(out) => WorkerItem::Done(Box::new(Processed { index: w.index, resized: w.resize, ..out })),
                         Err(ProcessImageError::Cancelled) => return Err(JobError::Cancelled),
                         Err(ProcessImageError::Unsupported(reason)) => WorkerItem::Unsupported { index: w.index, reason },
+                        Err(ProcessImageError::TooLarge(e)) => {
+                            return Err(JobError::Failed("tooLarge", format!("page {} image {}: {e}", img.page, img.object_name)));
+                        }
                         Err(ProcessImageError::Failed(e)) => {
                             return Err(JobError::Failed("image", format!("page {} image {}: {e}", img.page, img.object_name)));
                         }
@@ -922,6 +958,10 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             groups.push((id, vec![i]));
         }
     }
+    // colour variants of shared images (K value, DeviceGray): computed once per distinct change
+    // and written once, whatever the number of pages drawing them
+    let mut color_variants: Vec<Option<Stream>> = Vec::new();
+    let mut variant_ids: Vec<Option<lopdf::ObjectId>> = Vec::new();
     if !groups.is_empty() {
         let implicit_drawers = write::has_implicit_drawers(&doc);
         let replaced_or_removed: HashSet<(OwnerRef, String, u32)> = processed
@@ -957,13 +997,26 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             }
         }
         for (id, indices) in groups {
-            type GroupEntry = (usize, ImageColor, bool, Option<Stream>);
+            // (draw, change, changed, variant index)
+            type GroupEntry = (usize, ImageColor, bool, Option<usize>);
             let mut results: Vec<GroupEntry> = Vec::with_capacity(indices.len());
+            // the same change on the same stream gives the same variant: keyed by what it depends on
+            let mut memo: HashMap<String, (bool, Option<usize>)> = HashMap::new();
+            // variants are shared within this image's draws only (one source stream)
+            let group_start = color_variants.len();
             {
                 let st = doc.get_object(id).and_then(|o| o.as_stream()).map_err(|e| JobError::Failed("image", e.to_string()))?;
                 for &i in &indices {
                     let img = &images[i];
                     let (img_color, _) = color_plan(img, s);
+                    let key = format!("{img_color:?}|{:?}|{:?}|{}", img.resolved_cs, img.color_resources, img.bitmap);
+                    if let Some(&(changed, v)) = memo.get(&key) {
+                        results.push((i, img_color, changed, v));
+                        continue;
+                    }
+                    let mut variant: Option<Stream> = None;
+                    let mut changed = false;
+                    let mut done = false;
                     if !img.bitmap && matches!(img_color, ImageColor::DeviceGray(_)) {
                         // a calibrated gray keeps its tones: its curve is applied to the samples
                         // (the scan never plans DeviceGray for a curve it cannot read)
@@ -974,26 +1027,39 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                                 let (gw, gh, mut px) = extract::gray8_with_cs(&doc, st, img.resolved_cs.as_ref(), img.color_resources.as_ref())
                                     .map_err(|e| JobError::Failed("image", format!("page {} image {}: {e}", img.page, img.object_name)))?;
                                 crate::pdf::colorspace::remap_gray(&mut px, &lut);
-                                let new_st = write::gray_xobject(gw, gh, &px, Some(Object::Name(b"DeviceGray".to_vec())));
-                                results.push((i, img_color, true, Some(new_st)));
-                                continue;
+                                variant = Some(write::gray_xobject(gw, gh, &px, Some(Object::Name(b"DeviceGray".to_vec()))));
+                                changed = true;
+                                done = true;
                             }
                             GrayTone::Unreadable => {
                                 return Err(JobError::Failed("image", format!("page {} image {}: DeviceGray planned on a gray profile whose curve cannot be read", img.page, img.object_name)));
                             }
                         }
                     }
-                    let empty = extract::empty_bit(&doc, &st.dict, img.resolved_cs.as_ref(), false);
-                    let mut dict = st.dict.clone();
-                    let changed = apply_image_color(&doc, &mut dict, img_color, empty, img.color_resources.as_ref());
-                    let replacement = changed.then(|| Stream::new(dict, st.content.clone()).with_compression(false));
-                    results.push((i, img_color, changed, replacement));
+                    if !done {
+                        let empty = extract::empty_bit(&doc, &st.dict, img.resolved_cs.as_ref(), false);
+                        let mut dict = st.dict.clone();
+                        changed = apply_image_color(&doc, &mut dict, img_color, empty, img.color_resources.as_ref());
+                        variant = changed.then(|| Stream::new(dict, st.content.clone()).with_compression(false));
+                    }
+                    // an identical variant from another key (e.g. two names for one colour space)
+                    let v = variant.map(|new_st| {
+                        color_variants[group_start..]
+                            .iter()
+                            .position(|x| x.as_ref().is_some_and(|x| x.dict == new_st.dict && x.content == new_st.content))
+                            .map(|p| group_start + p)
+                            .unwrap_or_else(|| {
+                            color_variants.push(Some(new_st));
+                            variant_ids.push(None);
+                            color_variants.len() - 1
+                        })
+                    });
+                    memo.insert(key, (changed, v));
+                    results.push((i, img_color, changed, v));
                 }
             }
-            let first = &results[0];
-            let all_same = results.iter().all(|(_, _, ch, st)| {
-                *ch == first.2 && st.as_ref().map(|x| (&x.dict, &x.content)) == first.3.as_ref().map(|x| (&x.dict, &x.content))
-            });
+            let first = results[0];
+            let all_same = results.iter().all(|&(_, _, ch, v)| ch == first.2 && v == first.3);
             let can_mutate_in_place = !untouched_xobjects.contains(&id)
                 && !untouched_in_images.contains(&id)
                 && !conflicting_shared.contains(&id)
@@ -1001,20 +1067,22 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                 && !write::xobject_has_non_resource_referrers(&doc, id)
                 && all_same;
             if can_mutate_in_place {
-                if let (true, Some(new_st)) = (first.2, &first.3) {
+                if let (true, Some(v)) = (first.2, first.3) {
                     count_color(&mut summary, first.1);
                     if let Ok(st_mut) = doc.get_object_mut(id).and_then(|o| o.as_stream_mut()) {
-                        *st_mut = new_st.clone();
+                        if let Some(new_st) = color_variants[v].take() {
+                            *st_mut = new_st;
+                        }
                     }
                     let img = &images[first.0];
                     log.detail(&format!("p.{} {}: {:?} (in place)", img.page, img.object_name, first.1));
                 }
-            } else if results.iter().any(|(_, _, ch, _)| *ch) {
-                for (i, img_color, changed, new_st) in results {
-                    if let (true, Some(cloned)) = (changed, new_st) {
+            } else if results.iter().any(|&(_, _, ch, _)| ch) {
+                for (i, img_color, changed, v) in results {
+                    if let (true, Some(variant)) = (changed, v) {
                         let img = &images[i];
-                        log.detail(&format!("p.{} {}: {:?} (cloned shared XObject)", img.page, img.object_name, img_color));
-                        push(effective_owner[i], OwnerEntry::Image(i, OwnerItem::SwapXObject { main: cloned, img_color }), &mut by_owner);
+                        log.detail(&format!("p.{} {}: {:?} (shared colour variant {variant})", img.page, img.object_name, img_color));
+                        push(effective_owner[i], OwnerEntry::Image(i, OwnerItem::SwapXObject { variant, img_color }), &mut by_owner);
                     }
                 }
             }
@@ -1241,10 +1309,19 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                             log.detail(&format!("p.{} {}: removed (outside the trim box)", img.page, img.object_name));
                         }
                         OwnerItem::Fill(f) => changes.edits.push(Edit { name, occurrence, kind: EditKind::Fill(f) }),
-                        OwnerItem::SwapXObject { main, img_color } => {
+                        OwnerItem::SwapXObject { variant, img_color } => {
                             let new_name = write::free_name(&xobjects_now, &img.name_in_owner, &mut taken);
                             count_color(&mut summary, img_color);
-                            changes.new_xobjects.push((new_name.clone(), main));
+                            let vid = match variant_ids[variant] {
+                                Some(vid) => vid,
+                                None => {
+                                    let st = color_variants[variant].take().ok_or_else(|| JobError::Failed("image", "colour variant used twice".into()))?;
+                                    let vid = doc.add_object(Object::Stream(st));
+                                    variant_ids[variant] = Some(vid);
+                                    vid
+                                }
+                            };
+                            changes.new_xobject_refs.push((new_name.clone(), vid));
                             changes.edits.push(Edit { name, occurrence, kind: EditKind::SwapName { new_name } });
                         }
                         OwnerItem::Replace(p) => {
@@ -1263,7 +1340,15 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                             changes.edits.push(Edit {
                                 name,
                                 occurrence,
-                                kind: EditKind::Replace { new_name, local: p.local, under, mask_fill: p.mask_fill, fill: p.fill },
+                                kind: EditKind::Replace {
+                                    new_name,
+                                    local: p.local,
+                                    under,
+                                    mask_fill: p.mask_fill,
+                                    fill: p.fill,
+                                    // the pixels were turned (resize.rs: |rotation| > 0.001°)
+                                    clip_to_source: p.resized && img.rotation.abs() > 0.001,
+                                },
                             });
                         }
                     }
@@ -1398,6 +1483,8 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     // ── 4. save (temporary file, then rename: a failed save never leaves half a PDF) ──
     progress(Progress { phase: "save", done: 0, total: 1, percent: save_from });
     let tmp = temp_path(&job.output);
+    // removed on every way out of here (error, cancel, panic) unless renamed to the output
+    let mut tmp_guard = TempGuard(Some(tmp.clone()));
     // object streams in the source: compressed xref entries (also those a classic table
     // brings in through /XRefStm in hybrid files). An xref stream with only plain entries
     // has none, so the output stays classic too.
@@ -1490,6 +1577,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         let _ = std::fs::remove_file(&tmp);
         return Err(JobError::Failed("write", format!("{}: {e}", job.output.display())));
     }
+    tmp_guard.0 = None;
     progress(Progress { phase: "save", done: 1, total: 1, percent: 100.0 });
 
     summary.output = job.output.display().to_string();
@@ -1645,6 +1733,50 @@ fn write_debug_bytes(path: &Path, bytes: &[u8], log: &Log) {
     if let Err(e) = std::fs::write(path, bytes) {
         log.line(&format!("debug write failed ({}): {e}", path.display()));
     }
+}
+
+/// Peak bytes one image may need while it is processed: source samples, engine buffers and the
+/// encoded result, from the sizes measured by the scan (nothing decoded yet). An estimate on the
+/// safe side of the buffers in `imaging/resize.rs`, `imaging/copydot.rs`, `imaging/bluenoise.rs`.
+fn work_bytes(img: &PlacedImage, w: &Work, s: &Settings) -> u64 {
+    let (sw, sh) = (u64::from(img.pixel_width), u64::from(img.pixel_height));
+    let (dw, dh) = if w.resize { (u64::from(img.resize_w), u64::from(img.resize_h)) } else { (sw, sh) };
+    let src_px = sw.saturating_mul(sh);
+    let dst_px = dw.saturating_mul(dh);
+    let packed = |x: u64, y: u64| x.div_ceil(8).saturating_mul(y);
+    let rotated = w.resize && img.rotation.abs() > 0.001;
+    // a turned image becomes its upright bounding box: up to twice the pixels
+    let turn = |px: u64| -> u64 {
+        if !rotated {
+            return px;
+        }
+        let r = img.rotation.to_radians();
+        let k = r.cos().abs() + r.sin().abs();
+        (px as f64 * k * k).ceil().min(u64::MAX as f64) as u64
+    };
+    // source: packed bits; grayscale line art: 8-bit samples, black map, residue, mask bits
+    let mut bytes = if img.bitmap { packed(sw, sh) } else { src_px.saturating_mul(3).saturating_add(packed(sw, sh)) };
+    if w.resize {
+        let copydot = s.algorithm == "copydot" && dw > 0 && dh > 0 && crate::imaging::copydot::supports(sw as f64 / dw as f64, sh as f64 / dh as f64);
+        let engine = if copydot && !rotated {
+            // ink copy and result, packed
+            packed(dw, dh).saturating_mul(2).saturating_add(packed(sw, sh))
+        } else if copydot {
+            // 16-bit copy at the source size, turned canvas, dithering, then Copydot
+            src_px.saturating_mul(2).saturating_add(turn(src_px).saturating_mul(5)).saturating_add(packed(dw, dh).saturating_mul(2))
+        } else {
+            // 16-bit engine: horizontal pass (dw × sh), result, post-processing, turned canvas, dithering
+            dw.saturating_mul(sh).saturating_mul(2).saturating_add(turn(dst_px).saturating_mul(8))
+        };
+        bytes = bytes.saturating_add(engine);
+    }
+    let out_px = turn(dst_px);
+    if w.holes {
+        // solid map, result map, flood-fill stack
+        bytes = bytes.saturating_add(out_px.saturating_mul(4));
+    }
+    // result bits, G4 and Flate encodings, G4 round-trip check
+    bytes.saturating_add(packed(dw, dh).saturating_mul(4))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1877,6 +2009,7 @@ fn ext_err(e: ExtractError) -> ProcessImageError {
     match e {
         ExtractError::Unsupported(s) => ProcessImageError::Unsupported(s),
         ExtractError::Damaged(s) => ProcessImageError::Failed(s),
+        ExtractError::TooLarge(s) => ProcessImageError::TooLarge(s),
     }
 }
 
@@ -1887,6 +2020,18 @@ fn placement(img: &PlacedImage, new_w: u32, new_h: u32) -> Affine {
     match ctm.inverse() {
         Some(inv) => inv.concat(target),
         None => target,
+    }
+}
+
+/// Removes the temporary file of a save when dropped, unless it was renamed (`0` = None):
+/// also when the save or the audit panics.
+struct TempGuard(Option<PathBuf>);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 

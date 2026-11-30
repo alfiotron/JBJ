@@ -83,6 +83,8 @@ const RES_REL_TOL: f64 = 0.005;
 const COLOUR_EPS: f64 = 0.01;
 /// The two sample values of a 1-bit image must differ at least this much in lightness.
 const MIN_CONTRAST: f64 = 0.02;
+/// Lightness of a palette colour that may become paper in DeviceGray (white within ~3 %).
+const PAPER_WHITE: f64 = 0.97;
 
 fn rect(r: &DrawRecord) -> Rect {
     Rect::placed(Affine::from_array(r.ctm))
@@ -228,7 +230,9 @@ fn check_stencil_fill(r: &AuditRules, o: &DrawRecord, n: &DrawRecord) -> Result<
         return Ok(());
     }
     let what = |f: &Fill| format!("{:?} {:?}", fill_colour(f).0, fill_colour(f).1);
-    if !o.fill.is_black() {
+    // only black printed as black may change (its own rule, not the scan's): full black ink,
+    // no other colorant
+    if fill_black_level(&o.fill).is_none_or(|l| l < 1.0 - COLOUR_EPS) {
         return Err(format!("the colour of stencil /{} changed ({} → {}): only black may change", n.name, what(&o.fill), what(&n.fill)));
     }
     let Some(level) = fill_black_level(&n.fill) else {
@@ -255,6 +259,15 @@ fn check_colour_space(r: &AuditRules, o: &DrawRecord, n: &DrawRecord) -> Result<
         c.name == "Separation" || c.name == "DeviceN" || c.indexed.as_ref().is_some_and(|(b, ..)| b == "Separation" || b == "DeviceN")
     };
     if r.device_gray && cn.name == "DeviceGray" && !spot(co) {
+        // a 1-bit palette: its lighter colour becomes paper, so it must have been paper white
+        if co.indexed.is_some() && o.bits == 1 {
+            let l = |s| sample_lightness(co, o.decode.as_ref(), s);
+            if let (Some(l0), Some(l1)) = (l(0), l(1)) {
+                if l0.max(l1) < PAPER_WHITE {
+                    return Err(format!("a coloured palette entry of /{} became paper white (DeviceGray), lightness {:.2}", n.name, l0.max(l1)));
+                }
+            }
+        }
         return Ok(());
     }
     Err(format!("the colour space of /{} changed ({} → {})", n.name, co.name, cn.name))
@@ -412,7 +425,7 @@ fn check_pair(r: &AuditRules, o: &DrawRecord, n: &DrawRecord, split: bool, stats
 
 /// The original draw may be missing from the saved file.
 fn removable(r: &AuditRules, o: &DrawRecord) -> bool {
-    r.remove_outside_trim && !o.in_pattern && scan::mostly_outside_trim(o.trim.as_ref(), &rect(o))
+    r.remove_outside_trim && !o.in_pattern && scan::outside_trim_box(o.trim.as_ref(), &rect(o))
 }
 
 fn audit_page(r: &AuditRules, page: u32, orig: &[&DrawRecord], out: &[&DrawRecord], stats: &mut AuditStats) -> Result<(), AuditFailure> {
@@ -579,6 +592,36 @@ mod tests {
 
     fn check(o: Vec<DrawRecord>, n: Vec<DrawRecord>) -> Result<AuditStats, AuditFailure> {
         audit_draws(&rules(), &o, &n, 1)
+    }
+
+    #[test]
+    fn only_a_pure_black_stencil_fill_may_change() {
+        use crate::pdf::color::Space;
+        let mut r = rules();
+        r.device_gray = true;
+        let stencil = |space: Space, values: Vec<f64>| DrawRecord { stencil: true, cs: None, fill: Fill { space, values, op: Some("k".into()), ..Fill::default() }, ..draw() };
+        let to_gray = DrawRecord { stencil: true, cs: None, fill: Fill { space: Space::DeviceGray, values: vec![0.0], op: Some("g".into()), ..Fill::default() }, ..resampled() };
+        audit_draws(&r, &[stencil(Space::DeviceCMYK, vec![0.0, 0.0, 0.0, 1.0])], &[to_gray.clone()], 1).unwrap();
+        // a tint of black (K 90 %) and a rich black must keep their colour
+        for v in [vec![0.0, 0.0, 0.0, 0.9], vec![0.6, 0.4, 0.4, 1.0]] {
+            let e = audit_draws(&r, &[stencil(Space::DeviceCMYK, v.clone())], &[to_gray.clone()], 1).unwrap_err();
+            assert!(e.detail.contains("only black may change"), "{v:?}: {}", e.detail);
+        }
+    }
+
+    #[test]
+    fn coloured_palette_to_device_gray_fails() {
+        let mut r = rules();
+        r.device_gray = true;
+        let palette = |lookup: Vec<u8>| Some(ColorSpaceInfo { name: "Indexed".into(), components: 1, indexed: Some(("DeviceRGB".into(), 3, 1, lookup)) });
+        let gray = DrawRecord { decode: Some(vec![1.0, 0.0]), ..resampled() };
+        // [white, black] → DeviceGray: fine
+        let o = DrawRecord { cs: palette(vec![255, 255, 255, 0, 0, 0]), ..draw() };
+        audit_draws(&r, &[o], &[gray.clone()], 1).unwrap();
+        // [yellow, black] → DeviceGray: the yellow would print as paper
+        let o = DrawRecord { cs: palette(vec![255, 230, 0, 0, 0, 0]), ..draw() };
+        let e = audit_draws(&r, &[o], &[gray], 1).unwrap_err();
+        assert!(e.detail.contains("palette entry"), "{}", e.detail);
     }
 
     #[test]

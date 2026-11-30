@@ -131,6 +131,10 @@ pub enum EditKind {
         mask_fill: Option<String>,
         /// Black level / DeviceGray change of the fill (replaced stencil masks).
         fill: Option<FillChange>,
+        /// Clip to the original image rectangle (the unit square under the CTM at the `Do`).
+        /// Set for rotated draws: the new upright image covers the bounding box of the rotated
+        /// one, and its corner padding must not paint (opaque white or spot ink) outside it.
+        clip_to_source: bool,
     },
     /// Only the fill of a stencil mask changes; the image stays.
     Fill(FillChange),
@@ -294,8 +298,11 @@ pub fn rewrite_content_counted_with_doc(
             }
             EditKind::SwapName { new_name } => Some(format!("{} Do", content::encode_name(new_name.as_bytes()))),
             EditKind::SwapPattern { .. } => unreachable!(),
-            EditKind::Replace { new_name, local, under, mask_fill, fill: fill_change } => {
+            EditKind::Replace { new_name, local, under, mask_fill, fill: fill_change, clip_to_source } => {
                 let mut parts: Vec<String> = vec!["q".into()];
+                if *clip_to_source {
+                    parts.push("0 0 1 1 re W n".into());
+                }
                 if let Some(u) = under {
                     parts.push(format!("{} Do", content::encode_name(u.as_bytes())));
                 }
@@ -1259,7 +1266,7 @@ mod tests {
             Edit {
                 name: "Im1".into(),
                 occurrence: 1,
-                kind: EditKind::Replace { new_name: "JBJ_Im1_1".into(), local: Affine::new(2.0, 0.0, 0.0, 3.0, 4.0, 5.0), under: None, mask_fill: None, fill: None },
+                kind: EditKind::Replace { new_name: "JBJ_Im1_1".into(), local: Affine::new(2.0, 0.0, 0.0, 3.0, 4.0, 5.0), under: None, mask_fill: None, fill: None, clip_to_source: false },
             },
             Edit { name: "Im2".into(), occurrence: 0, kind: EditKind::Remove },
         ];
@@ -1420,6 +1427,27 @@ mod tests {
     }
 
     #[test]
+    fn rotated_replace_is_clipped_to_the_original_rectangle() {
+        let content = b"q 70 10 -10 70 100 100 cm /Im0 Do Q".to_vec();
+        let edits = vec![Edit {
+            name: "Im0".into(),
+            occurrence: 0,
+            kind: EditKind::Replace {
+                new_name: "JBJ_Im0_1".into(),
+                local: Affine::new(1.2, 0.0, 0.0, 1.2, -0.1, -0.1),
+                under: None,
+                mask_fill: None,
+                fill: None,
+                clip_to_source: true,
+            },
+        }];
+        let out = String::from_utf8(rewrite_content(&content, &edits).unwrap()).unwrap();
+        let compact = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        // the clip is set under the original CTM, before the new placement
+        assert!(compact.contains("cm q 0 0 1 1 re W n 1.2 0 0 1.2 -0.1 -0.1 cm /JBJ_Im0_1 Do Q Q"), "{compact}");
+    }
+
+    #[test]
     fn replace_draws_grayscale_residue_before_local_matrix() {
         let content = b"q 0 72 -72 0 100 100 cm /Im0 Do Q".to_vec();
         let edits = vec![Edit {
@@ -1431,6 +1459,7 @@ mod tests {
                 under: Some("JBJ_Im0_1_gray".into()),
                 mask_fill: Some("0 g".into()),
                 fill: None,
+                clip_to_source: false,
             },
         }];
         let out = String::from_utf8(rewrite_content(&content, &edits).unwrap()).unwrap();
