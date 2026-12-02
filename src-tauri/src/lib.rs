@@ -22,6 +22,19 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
+/// Locks a mutex even if a thread panicked while holding it: the data behind these locks
+/// (settings, job slot, menu flags, log file, tile cache) stays usable, so one failed job
+/// never makes every later command panic on a poisoned lock.
+pub(crate) trait LockExt<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// The job in progress (None when idle) and a Stop that arrived before it was registered.
 #[derive(Default)]
 pub struct JobState(Mutex<JobSlot>);
@@ -45,7 +58,7 @@ pub struct HotState {
 /// True when at least one hot folder is switched on and points somewhere: JBJ keeps running.
 /// Never before the licence agreement is accepted.
 fn hot_folders_active(app: &AppHandle) -> bool {
-    eula_ok(app) && app.try_state::<AppState>().is_some_and(|s| s.settings.lock().unwrap().hot_folders.iter().any(|h| h.enabled && !h.path.trim().is_empty()))
+    eula_ok(app) && app.try_state::<AppState>().is_some_and(|s| s.settings.locked().hot_folders.iter().any(|h| h.enabled && !h.path.trim().is_empty()))
 }
 
 /// Whether the current licence agreement is accepted (see [`eula`]).
@@ -260,7 +273,7 @@ pub struct MenuState(Mutex<menu::MenuFlags>);
 
 fn cancel_active_analysis(app: &AppHandle) -> (u64, Arc<AtomicBool>) {
     let handle = app.state::<AnalysisState>();
-    let mut state = handle.0.lock().unwrap();
+    let mut state = handle.0.locked();
     if let Some(prev) = state.1.take() {
         prev.store(true, Ordering::Relaxed);
     }
@@ -272,7 +285,7 @@ fn cancel_active_analysis(app: &AppHandle) -> (u64, Arc<AtomicBool>) {
 
 fn stop_active_analysis(app: &AppHandle) {
     let handle = app.state::<AnalysisState>();
-    let mut state = handle.0.lock().unwrap();
+    let mut state = handle.0.locked();
     if let Some(prev) = state.1.take() {
         prev.store(true, Ordering::Relaxed);
     }
@@ -300,12 +313,12 @@ fn settings_path(app: &AppHandle) -> PathBuf {
 }
 
 fn current(app: &AppHandle) -> Settings {
-    app.state::<AppState>().settings.lock().unwrap().clone()
+    app.state::<AppState>().settings.locked().clone()
 }
 
 fn apply_menu(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let handle = app.state::<MenuState>();
-    let flags = *handle.0.lock().unwrap();
+    let flags = *handle.0.locked();
     let m = menu::build_with_state(app, settings, flags).map_err(|e| e.to_string())?;
     app.set_menu(m).map(|_| ()).map_err(|e| e.to_string())
 }
@@ -314,7 +327,7 @@ fn apply_menu(app: &AppHandle, settings: &Settings) -> Result<(), String> {
 /// write lock.
 fn update(app: &AppHandle, f: impl FnOnce(&Settings) -> Result<Settings, String>) -> Result<Settings, String> {
     let state = app.state::<AppState>();
-    let _w = state.write.lock().unwrap();
+    let _w = state.write.locked();
     let next = f(&current(app))?;
     commit(app, next)
 }
@@ -323,7 +336,7 @@ fn update(app: &AppHandle, f: impl FnOnce(&Settings) -> Result<Settings, String>
 fn commit(app: &AppHandle, next: Settings) -> Result<Settings, String> {
     let state = app.state::<AppState>();
     next.save(&state.path).map_err(|e| format!("cannot save settings: {e}"))?;
-    *state.settings.lock().unwrap() = next.clone();
+    *state.settings.locked() = next.clone();
     if let Some(hot) = app.try_state::<HotState>() {
         hot.engine.configure(hot_folders_for(app, &next), next.effective_language());
     }
@@ -339,7 +352,7 @@ fn set_ui_state(app: AppHandle, can_open: bool, can_save_as: bool, can_start: bo
     let next = menu::MenuFlags { can_open, can_save_as, can_start, can_stop };
     {
         let handle = app.state::<MenuState>();
-        let mut cur = handle.0.lock().unwrap();
+        let mut cur = handle.0.locked();
         if *cur == next {
             return Ok(());
         }
@@ -430,7 +443,7 @@ async fn save_settings(app: AppHandle, patch: serde_json::Value) -> Result<Setti
 }
 
 fn job_running(app: &AppHandle) -> bool {
-    app.state::<JobState>().0.lock().unwrap().running.is_some()
+    app.state::<JobState>().0.locked().running.is_some()
 }
 
 /// Whether a job is running (the Settings window asks when it opens; later it follows `job-running`).
@@ -505,7 +518,7 @@ async fn analyze_pdf(app: AppHandle, path: String) -> Result<Analysis, String> {
     .map_err(|e| e.to_string())
     .and_then(|r| r);
     let handle = app.state::<AnalysisState>();
-    let mut state = handle.0.lock().unwrap();
+    let mut state = handle.0.locked();
     if state.0 == gen_id {
         state.1 = None;
     }
@@ -527,9 +540,9 @@ async fn start_job(app: AppHandle, path: String, output: String, job_id: u64) ->
     // saved at the same moment lands either before (used) or after (refused as jobRunning)
     let s = {
         let app_state = app.state::<AppState>();
-        let _w = app_state.write.lock().unwrap();
+        let _w = app_state.write.locked();
         let state = app.state::<JobState>();
-        let mut slot = state.0.lock().unwrap();
+        let mut slot = state.0.locked();
         if slot.running.is_some() {
             return Err("busy".into());
         }
@@ -554,7 +567,7 @@ async fn start_job(app: AppHandle, path: String, output: String, job_id: u64) ->
         }
         let last = Mutex::new((std::time::Instant::now(), ""));
         let progress = move |p: job::Progress| {
-            let mut l = last.lock().unwrap();
+            let mut l = last.locked();
             // throttle, but never skip a phase change or the end of a phase
             if l.1 != p.phase || p.done == p.total || l.0.elapsed().as_millis() > 60 {
                 *l = (std::time::Instant::now(), p.phase);
@@ -570,7 +583,7 @@ async fn start_job(app: AppHandle, path: String, output: String, job_id: u64) ->
     .await
     .map_err(|e| e.to_string())
     .and_then(|r| r);
-    app.state::<JobState>().0.lock().unwrap().running = None;
+    app.state::<JobState>().0.locked().running = None;
     app.state::<HotState>().engine.end_manual();
     mark_temp(&app, None);
     let _ = app.emit("job-running", false);
@@ -615,7 +628,7 @@ fn clean_stale_temp(app: &AppHandle) {
 #[tauri::command]
 fn cancel_job(app: AppHandle, job_id: u64) {
     let state = app.state::<JobState>();
-    let mut slot = state.0.lock().unwrap();
+    let mut slot = state.0.locked();
     match slot.running.as_ref() {
         Some((id, flag, _)) if *id == job_id => flag.store(true, Ordering::Relaxed),
         // not registered yet: `start_job` with this id starts already cancelled
@@ -627,7 +640,7 @@ fn cancel_job(app: AppHandle, job_id: u64) {
 /// What the settings file lost at startup (shown once: later calls get None).
 #[tauri::command]
 fn take_settings_issue(app: AppHandle) -> Option<settings::LoadIssue> {
-    app.state::<AppState>().load_issue.lock().unwrap().take()
+    app.state::<AppState>().load_issue.locked().take()
 }
 
 /// True if something already exists at `path` (the automatic output name).
@@ -731,7 +744,7 @@ pub fn run() {
             app.manage(LicenceState(store.clone()));
             let gate = hotfolder::Authorizer(Arc::new(move || store.authorize()));
             let engine = hotfolder::HotEngine::new(
-                hotfolder::HotOptions { log_dir: log_dir(app.handle()), authorize: Some(gate), ..Default::default() },
+                hotfolder::HotOptions { log_dir: log_dir(app.handle()), ..hotfolder::HotOptions::new(gate) },
                 hotfolder::HotEvents {
                     // the status icon menu is updated on the main thread without waiting for
                     // it: the engine thread never blocks on the UI (quit waits for that thread)
@@ -881,4 +894,24 @@ pub fn run() {
             tauri::RunEvent::Reopen { .. } => show_main(app),
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LockExt;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_panic_while_locked_does_not_poison_later_commands() {
+        let m = Arc::new(Mutex::new(1));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.locked();
+            panic!("job failed while holding the lock");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        *m.locked() += 1;
+        assert_eq!(*m.locked(), 2);
+    }
 }

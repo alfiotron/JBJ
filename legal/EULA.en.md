@@ -78,6 +78,8 @@ Updates and support are provided on the terms stated in the Order. Without a spe
 
 The Licensor warrants that the Software works substantially as described in the user guide. Otherwise the Software is provided **as is**: the Licensor does not warrant that it is error-free, that it runs without interruption or that it suits every workflow, press or RIP.
 
+The Software **is not a preflight system** and does not check that incoming PDFs are correct (fonts, colours, bleed, resolution, overprint, transparency, compliance with standards or with what the customer intended): it assumes that every PDF has already been checked with dedicated tools, or will be checked right after processing, under the Licensee’s responsibility. The checks the Software runs concern only the changes it makes; errors already present in the incoming PDF remain in the processed PDF and are not attributable to the Licensor.
+
 The Licensee acknowledges that prepress requires checks: **before going to press it must check the processed PDFs** (for example with proofs) and keep the originals. Processing stopping when the licence expires is not a breach by the Licensor: renewing on time is the Licensee’s responsibility.
 
 ## 11. Limitation of liability

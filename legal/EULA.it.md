@@ -76,6 +76,8 @@ Aggiornamenti e assistenza sono forniti alle condizioni indicate nell’Ordine. 
 
 Il Licenziante garantisce che il Software funziona in modo sostanzialmente conforme alla guida. Per il resto il Software è fornito **nello stato in cui si trova**: il Licenziante non garantisce che sia privo di errori, che funzioni senza interruzioni o che sia adatto a ogni flusso di lavoro, macchina da stampa o RIP.
 
+Il Software **non è un sistema di preflight** e non verifica la correttezza dei PDF in ingresso (caratteri, colori, abbondanze, risoluzione, sovrastampe, trasparenze, conformità agli standard o corrispondenza con quanto voluto dal committente): presuppone che ogni PDF sia già stato controllato con strumenti appositi, o che lo sia subito dopo l’elaborazione, sotto la responsabilità del Licenziatario. I controlli eseguiti dal Software riguardano solo le modifiche che esso apporta; gli errori già presenti nel PDF in ingresso restano nel PDF elaborato e non sono imputabili al Licenziante.
+
 Il Licenziatario riconosce che la prestampa richiede verifiche: **prima di andare in macchina deve controllare i PDF elaborati** (per esempio con prove di stampa) e conservare gli originali. L’interruzione dell’elaborazione alla scadenza della licenza non costituisce inadempimento del Licenziante: rinnovare in tempo spetta al Licenziatario.
 
 ## 11. Limitazione di responsabilità

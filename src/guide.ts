@@ -1,10 +1,17 @@
-// Guide window: shows GUIDA_UTENTE.md (the only copy of the text, bundled at build time)
-// with a table of contents, search and links to single sections.
+// Guide window: shows the user guide in the app language, GUIDA_UTENTE.md (Italian) or
+// USER_GUIDE.md (English), bundled at build time, with a table of contents, search and links
+// to single sections. The two files have the same headings in the same order
+// (scripts/check-guides.mjs): a section asked by its Italian anchor opens the same section of
+// the English guide. The third-party licence notices (LICENZE_TERZE_PARTI.md /
+// THIRD_PARTY_LICENSES.md, generated) close each guide as chapter 9.
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { marked } from "marked";
-import source from "../GUIDA_UTENTE.md?raw";
+import guideIt from "../GUIDA_UTENTE.md?raw";
+import licencesIt from "../LICENZE_TERZE_PARTI.md?raw";
+import licencesEn from "../THIRD_PARTY_LICENSES.md?raw";
+import guideEn from "../USER_GUIDE.md?raw";
 import { applyI18n, lang, setLang, t } from "./i18n";
 import { effectiveLanguage, inTauri, loadSettings, onSettingsChanged, type Settings } from "./settings-api";
 
@@ -30,16 +37,68 @@ interface Section {
   item: HTMLLIElement;
 }
 const sections: Section[] = [];
+type GuideLang = "it" | "en";
+const SOURCES: Record<GuideLang, string> = {
+  it: `${guideIt.trimEnd()}\n\n---\n\n${licencesIt}`,
+  en: `${guideEn.trimEnd()}\n\n---\n\n${licencesEn}`,
+};
+/** The guide's own index, replaced by the sidebar. */
+const INDEX_TITLES = ["Indice", "Contents"];
+let shown: GuideLang | null = null;
 
-function render() {
-  article.innerHTML = marked.parse(source, { async: false });
+/** Section ids of a guide in order, computed from the Markdown as render() assigns them. */
+const idCache = new Map<GuideLang, string[]>();
+function sectionIds(l: GuideLang): string[] {
+  let ids = idCache.get(l);
+  if (ids) return ids;
+  const used = new Map<string, number>();
+  const box = document.createElement("div");
+  ids = [];
+  for (const token of marked.lexer(SOURCES[l])) {
+    if (token.type !== "heading" || token.depth < 2 || token.depth > 5) continue;
+    box.innerHTML = marked.parseInline(token.text, { async: false });
+    const text = box.textContent ?? "";
+    if (token.depth === 2 && INDEX_TITLES.includes(text)) continue;
+    const base = slug(text);
+    const seen = used.get(base) ?? 0;
+    used.set(base, seen + 1);
+    ids.push(seen ? `${base}-${seen}` : base);
+  }
+  idCache.set(l, ids);
+  return ids;
+}
+
+/** The id of a section in the guide shown, given its id in either language. */
+function localId(id: string): string {
+  if (document.getElementById(id) || !shown) return id;
+  for (const l of ["it", "en"] as const) {
+    const i = sectionIds(l).indexOf(id);
+    if (i >= 0) return sectionIds(shown)[i] ?? id;
+  }
+  return id;
+}
+
+/** The index of the section being read, to keep the place when the language changes. */
+function currentIndex(): number {
+  return sections.findIndex((s) => s.link.getAttribute("aria-current") === "true");
+}
+
+function render(l: GuideLang) {
+  if (shown === l) return;
+  const keep = currentIndex();
+  shown = l;
+  sections.length = 0;
+  toc.replaceChildren();
+  article.lang = l;
+  toc.lang = l;
+  article.innerHTML = marked.parse(SOURCES[l], { async: false });
   article.querySelectorAll<HTMLAnchorElement>('a[href^="https://"]').forEach((link) => {
     link.target = "_blank";
     link.rel = "noopener noreferrer";
   });
 
   // the Markdown's own index is replaced by the sidebar
-  const index = [...article.querySelectorAll("h2")].find((h) => h.textContent === "Indice");
+  const index = [...article.querySelectorAll("h2")].find((h) => INDEX_TITLES.includes(h.textContent ?? ""));
   if (index) {
     while (index.nextElementSibling && index.nextElementSibling.tagName !== "H2") index.nextElementSibling.remove();
     index.remove();
@@ -86,6 +145,9 @@ function render() {
 
     sections.push({ heading, level, text: plain(text), link, item });
   });
+  if (keep > 0 && sections[keep]) goTo(sections[keep].heading.id, false);
+  if (search.value.trim()) filter();
+  markCurrent();
 }
 
 function reduceMotion() {
@@ -93,7 +155,7 @@ function reduceMotion() {
 }
 
 function goTo(id: string, focus = true) {
-  const target = document.getElementById(id);
+  const target = document.getElementById(localId(id));
   if (!target) return;
   const top = target.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop - 12;
   main.scrollTo({ top, behavior: reduceMotion() || !focus ? "auto" : "smooth" });
@@ -170,9 +232,6 @@ function renderTexts() {
   applyI18n();
   search.placeholder = t("guide.search");
   $("version").textContent = version ? t("guide.version", { v: version }) : "";
-  $("langNote").hidden = lang() === "it"; // the guide is written in Italian
-  article.lang = "it";
-  toc.lang = "it";
   document.title = t("guide.window");
   if (inTauri) void getCurrentWindow().setTitle(document.title);
   showCount();
@@ -181,6 +240,7 @@ function renderTexts() {
 async function apply(s: Settings) {
   const l = await effectiveLanguage(s);
   if (l !== lang()) setLang(l);
+  render(l === "en" ? "en" : "it");
   renderTexts();
 }
 
@@ -219,7 +279,7 @@ main.addEventListener("scroll", () => {
   });
 }, { passive: true });
 
-render();
+render(lang() === "en" ? "en" : "it");
 renderTexts();
 markCurrent();
 

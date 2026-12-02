@@ -270,7 +270,7 @@ const GUIDE_SECTION: Record<Pane, string> = {
   resample: "32-ricampionamento",
   blacks: "33-neri-pieni-e-spazio-colore",
   advanced: "36-impostazioni-avanzate",
-  licence: "37-licenza",
+  licence: "38-licenza",
 };
 $("helpBtn").addEventListener("click", () => void openGuide(GUIDE_SECTION[pane]).catch(() => showError(t("err.guide"))));
 $("resetBtn").addEventListener("click", () => void confirmReset().catch(() => showError(t("err.dialog"))));

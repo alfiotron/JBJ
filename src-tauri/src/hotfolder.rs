@@ -175,20 +175,30 @@ pub struct HotOptions {
     pub poll: Duration,
     /// Folder of `jbj.log` (the captured lines also go into the `.log` reports).
     pub log_dir: Option<PathBuf>,
-    /// The licence gate, asked before every PDF is taken (the app always sets it; without it,
-    /// as in tests and tools, PDFs are processed).
-    pub authorize: Option<Authorizer>,
+    /// The licence gate, asked before every PDF is taken. Required: there is no way to build
+    /// the options without one (tests pass `Authorizer::unchecked_for_tests()` explicitly).
+    pub authorize: Authorizer,
 }
 
-impl Default for HotOptions {
-    fn default() -> Self {
-        HotOptions { settle: Duration::from_millis(1500), poll: Duration::from_secs(1), log_dir: None, authorize: None }
+impl HotOptions {
+    /// Default timings, no log folder, and the given licence gate.
+    pub fn new(authorize: Authorizer) -> Self {
+        HotOptions { settle: Duration::from_millis(1500), poll: Duration::from_secs(1), log_dir: None, authorize }
     }
 }
 
 /// The licence gate of the hot folders.
 #[derive(Clone)]
 pub struct Authorizer(pub Arc<dyn Fn() -> Result<JobPermit, Refusal> + Send + Sync>);
+
+impl Authorizer {
+    /// A gate that always lets PDFs through, for tests of the engine without a licence store.
+    /// Never use it in the app: the app passes `LicenceStore::authorize`.
+    #[doc(hidden)]
+    pub fn unchecked_for_tests() -> Self {
+        Authorizer(Arc::new(|| Ok(JobPermit::without_licence_gate())))
+    }
+}
 
 impl std::fmt::Debug for Authorizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1288,7 +1298,7 @@ fn try_start(inner: &Arc<Inner>, log: &Log) -> Option<std::thread::JoinHandle<()
     if inner.lock().active.is_some() {
         return None;
     }
-    let permit = match inner.opts.authorize.as_ref().map(|a| (a.0)()).unwrap_or_else(|| Ok(JobPermit::without_licence_gate())) {
+    let permit = match (inner.opts.authorize.0)() {
         Ok(p) => {
             set_licence_block(inner, None, log);
             p

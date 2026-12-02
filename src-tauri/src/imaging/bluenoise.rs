@@ -8,6 +8,7 @@ use super::tiff::Bitmap;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::LockExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const TILE_BASE: usize = 128;
@@ -123,11 +124,11 @@ fn tile(w: usize, h: usize) -> Arc<Vec<f32>> {
     type TileCache = OnceLock<Mutex<HashMap<(usize, usize), Arc<Vec<f32>>>>>;
     static CACHE: TileCache = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(t) = cache.lock().unwrap().get(&(w, h)) {
+    if let Some(t) = cache.locked().get(&(w, h)) {
         return t.clone();
     }
     let t = Arc::new(generate_void_and_cluster(w, h, 42));
-    cache.lock().unwrap().insert((w, h), t.clone());
+    cache.locked().insert((w, h), t.clone());
     t
 }
 

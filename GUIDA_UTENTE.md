@@ -8,6 +8,9 @@ Per ogni PDF aperto, JBJ analizza pagine, moduli XObject e trasformazioni grafic
 
 ## Indice
 
+- [Primi passi](#primi-passi)
+   - [Cosa fa JBJ e cosa non fa](#cosa-fa-jbj-e-cosa-non-fa)
+   - [Il primo lavoro in 6 passi](#il-primo-lavoro-in-6-passi)
 1. [Panoramica dell’interfaccia e flusso di lavoro](#1-panoramica-dellinterfaccia-e-flusso-di-lavoro)
 2. [Tabella riassuntiva di tutte le impostazioni](#2-tabella-riassuntiva-di-tutte-le-impostazioni)
 3. [Spiegazione dettagliata di ogni impostazione](#3-spiegazione-dettagliata-di-ogni-impostazione)
@@ -17,8 +20,8 @@ Per ogni PDF aperto, JBJ analizza pagine, moduli XObject e trasformazioni grafic
    - [Pagina](#34-pagina)
    - [Impostazioni Generali](#35-impostazioni-generali)
    - [Impostazioni Avanzate](#36-impostazioni-avanzate)
-   - [Licenza](#37-licenza)
    - [Conformità](#37-conformità)
+   - [Licenza](#38-licenza)
 4. [Barra dei menu e scorciatoie da tastiera](#4-barra-dei-menu-e-scorciatoie-da-tastiera)
 5. [Formati supportati, limiti noti e file di configurazione](#5-formati-supportati-limiti-noti-e-file-di-configurazione)
 6. [Messaggi di errore e risoluzione dei problemi](#6-messaggi-di-errore-e-risoluzione-dei-problemi)
@@ -32,6 +35,35 @@ Per ogni PDF aperto, JBJ analizza pagine, moduli XObject e trasformazioni grafic
    - [Chiudere la finestra e uscire da JBJ](#86-chiudere-la-finestra-e-uscire-da-jbj)
    - [Dischi di rete](#87-dischi-di-rete)
    - [Consigli pratici](#88-consigli-pratici)
+9. [Licenze del software di terze parti](#9-licenze-del-software-di-terze-parti)
+
+---
+
+## Primi passi
+
+### Cosa fa JBJ e cosa non fa
+
+JBJ fa **una cosa sola**: porta le immagini al tratto del PDF alla risoluzione esatta della tua macchina da stampa e, se lo chiedi, alleggerisce i neri pieni o li converte in `DeviceGray`. Il resto del PDF (testi, vettoriali, immagini a colori, impaginazione) resta com’era.
+
+> **JBJ non è un preflight.** JBJ **non controlla che il PDF in entrata sia corretto**: non verifica font, colori e profili, abbondanze e formato, risoluzione delle immagini a colori, sovrastampe, trasparenze, conformità PDF/X, né che il contenuto sia quello che il cliente voleva. JBJ dà per scontato che il PDF **sia già stato controllato** con un software di preflight, oppure che **lo sarà subito dopo** l’elaborazione con un software apposito, prima di andare in macchina. Un errore già presente nel PDF in entrata resta anche nel PDF elaborato.
+
+Anche i controlli di JBJ riguardano **solo il suo lavoro**, non la correttezza del PDF:
+
+- la **Verifica conformità** e il controllo di presenza confrontano le pagine elaborate con l’originale per accertare che JBJ non abbia rovinato nulla: non giudicano l’originale;
+- gli avvisi sulle pagine lasciate intatte (formati non supportati, contenuto illeggibile) dicono dove JBJ **non** è intervenuto: quelle pagine vanno controllate come qualsiasi altra.
+
+Il flusso consigliato è quindi: **preflight → JBJ → prova di stampa → tiratura**. Come prevede anche il contratto di licenza, prima di andare in macchina controlla sempre il PDF elaborato (per esempio con una prova di stampa) e conserva l’originale.
+
+### Il primo lavoro in 6 passi
+
+1. **Accetta il contratto e installa la licenza.** Al primo avvio JBJ mostra il contratto di licenza. Poi installa il file `.jbjlic` che hai ricevuto: trascinalo sulla finestra di JBJ, oppure usa **Impostazioni › Licenza › Installa licenza…** (dettagli in [Licenza](#38-licenza)).
+2. **Scegli la stampante.** In alto nella barra laterale scegli la macchina su cui stamperai. La sua risoluzione deve essere quella **nativa** della macchina: se la tua non c’è, aggiungila in **Impostazioni › Stampanti** (vedi [Stampante](#31-stampante)).
+3. **Lascia le altre impostazioni come sono.** Per il primo lavoro i valori predefiniti vanno bene: ricampionamento *JBJ area coverage*, nessun intervento sui neri.
+4. **Apri il PDF.** Trascinalo sulla finestra, oppure premi **Apri PDF** (`⌘O` / `Ctrl+O`). JBJ lo analizza senza modificarlo e mostra nella scheda **Cosa farà JBJ** quante immagini ricampionerà.
+5. **Premi Avvia** (`⌘R` / `Ctrl+R`). JBJ salva un nuovo file `Processed_<nome>.pdf` nella stessa cartella dell’originale, che **non viene mai modificato**.
+6. **Controlla il risultato.** Leggi il riepilogo finale: le eventuali pagine in arancione vanno guardate a vista. Poi fai il preflight, se non l’hai fatto prima, e una prova di stampa prima della tiratura.
+
+Per saperne di più: [Flusso di lavoro in 5 passi](#flusso-di-lavoro-in-5-passi), [Hot Folder](#8-hot-folder) per i PDF che arrivano di continuo, [Messaggi di errore](#6-messaggi-di-errore-e-risoluzione-dei-problemi) se qualcosa non va.
 
 ---
 
@@ -54,7 +86,7 @@ Con **Rifiuto**, o chiudendo la finestra, JBJ si chiude. Finché il contratto no
 
 Il contratto si rilegge in qualunque momento dal menu **Aiuto › Contratto di licenza…** o da **Impostazioni › Generali › Informazioni**; in fondo alla finestra trovi la data in cui è stato accettato.
 
-Accettato il contratto, per elaborare i PDF serve anche una **licenza valida** intestata alla tua azienda: vedi [Licenza](#37-licenza).
+Accettato il contratto, per elaborare i PDF serve anche una **licenza valida** intestata alla tua azienda: vedi [Licenza](#38-licenza).
 
 La **versione** di JBJ si ritrova in qualunque momento:
 
@@ -441,7 +473,7 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Generali**:
 - **Aspetto** *(solo informativo)*: JBJ segue automaticamente il tema chiaro o scuro configurato nel sistema operativo (su macOS: *Impostazioni di Sistema › Aspetto*) e cambia aspetto dal vivo senza opzioni interne.
 - **Lingua** (`language`):
   - **Come il sistema** *(predefinito)*: usa l’inglese se la lingua del sistema operativo inizia con `en`, altrimenti l’italiano.
-  - **Italiano** / **English**: forza immediatamente la lingua scelta sia nelle finestre sia nella barra dei menu.
+  - **Italiano** / **English**: forza immediatamente la lingua scelta nelle finestre, nella barra dei menu e in questa guida, che esiste in italiano e in inglese.
   - La preferenza di lingua viene conservata anche quando ripristini i valori predefiniti.
 - **Cartella del PDF elaborato** (`outputFolder`):
   - **Stessa cartella dell’originale** *(predefinito)*: salva automaticamente accanto al PDF aperto.
@@ -494,7 +526,7 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Avanzate**:
   - Se tutte le pagine modificate superano entrambi i controlli, JBJ salva il PDF e riporta nel riepilogo finale **«N pagine verificate»** *(«1 pagina verificata» per una sola pagina)*.
   - Se anche una sola pagina non supera la verifica, scatta la regola **fail-fast**: JBJ si ferma prima del salvataggio indicando la pagina e il tipo di errore, senza scrivere alcun PDF su disco. I dettagli tecnici vengono registrati in `jbj.log`; se è attivo anche **Debug**, nella cartella `<nome_output>_jbj_debug/` vengono salvati `Page_<n>_conformita_orig.tif`, `Page_<n>_conformita_out.tif` e `Page_<n>_conformita_diff.tif`.
 
-### 3.7 Licenza
+### 3.8 Licenza
 
 JBJ elabora i PDF solo con una **licenza valida**. La licenza è intestata alla tua azienda, riconosciuta dalla **partita IVA**, e vale su **tutti i computer dell’azienda**, in tutte le sedi con la stessa partita IVA. Le altre società del gruppo sono coperte solo se sono nominate nell’ordine (in quel caso le vedi elencate nella licenza). La licenza ha una **data di scadenza** e non c’è tolleranza: vale fino alla fine dell’ultimo giorno indicato, ora italiana.
 
@@ -537,7 +569,7 @@ La guida si apre dal menu **Aiuto › Guida di JBJ** o dal pulsante con il punto
 | Comando | macOS | Windows / Linux | Azione |
 | :--- | :---: | :---: | :--- |
 | **Informazioni su JBJ** (menu **JBJ**) | — | — | Mostra nome, versione e copyright di JBJ |
-| **Licenza…** (menu **JBJ**) | — | — | Apre Impostazioni › Licenza: stato, intestatario, scadenza e installazione della licenza (vedi [Licenza](#37-licenza)) |
+| **Licenza…** (menu **JBJ**) | — | — | Apre Impostazioni › Licenza: stato, intestatario, scadenza e installazione della licenza (vedi [Licenza](#38-licenza)) |
 | **Impostazioni…** | `⌘,` | `Ctrl+,` | Apre o porta in primo piano la finestra Impostazioni |
 | **Apri PDF…** | `⌘O` | `Ctrl+O` | Sceglie un PDF da analizzare |
 | **Apri recenti** | — | — | Riapre uno degli ultimi 10 PDF aperti (con *Cancella menu* per svuotarlo) |

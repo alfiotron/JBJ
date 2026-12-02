@@ -4,6 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use crate::LockExt;
 use std::sync::Mutex;
 
 /// Keeps the log below ~2 MB: when bigger, the old file becomes `jbj.1.log`.
@@ -52,7 +53,7 @@ impl Log {
         if let Some(c) = &self.captured {
             c.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{stamp}  {msg}"));
         }
-        if let Some(f) = self.file.lock().unwrap().as_mut() {
+        if let Some(f) = self.file.locked().as_mut() {
             let _ = f.write_all(text.as_bytes());
         }
         if cfg!(debug_assertions) {

@@ -107,7 +107,12 @@ fn harness_with(folders: &[HotFolder], settle: Duration, authorize: Option<jbj_l
     let snapshots = Arc::new(Mutex::new(Vec::new()));
     let (pf, sn) = (progress_files.clone(), snapshots.clone());
     let engine = HotEngine::new(
-        HotOptions { settle, poll: Duration::from_millis(40), log_dir: None, authorize },
+        HotOptions {
+            settle,
+            poll: Duration::from_millis(40),
+            log_dir: None,
+            authorize: authorize.unwrap_or_else(jbj_lib::hotfolder::Authorizer::unchecked_for_tests),
+        },
         HotEvents {
             on_state: Box::new(move |s| sn.lock().unwrap().push(s.clone())),
             on_progress: Box::new(move |p| {
