@@ -43,7 +43,7 @@ pub struct AuditRules {
 
 impl AuditRules {
     pub fn from_settings(s: &Settings) -> Self {
-        let rewrite_black = s.rewrite_black && s.mask_black_level < 0.99;
+        let rewrite_black = s.rewrites_black();
         Self {
             enable_resize: s.enable_resize,
             remove_outside_trim: s.enable_remove_strips,
@@ -215,7 +215,7 @@ fn fill_black_level(f: &Fill) -> Option<f64> {
         (Space::DeviceGray | Space::Gray, 1) => Some(1.0 - v[0]),
         (Space::DeviceCMYK | Space::Cmyk, 4) if v[..3].iter().all(|x| x.abs() <= COLOUR_EPS) => Some(v[3]),
         (Space::DeviceRGB | Space::Rgb, 3) if (v[0] - v[1]).abs() <= COLOUR_EPS && (v[1] - v[2]).abs() <= COLOUR_EPS => Some(1.0 - v[0]),
-        (Space::SepBlack, 1) => Some(v[0]),
+        (Space::SepBlack | Space::SepBlackStep, 1) => Some(v[0]),
         _ => None,
     }
 }

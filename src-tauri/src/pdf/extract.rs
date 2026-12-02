@@ -45,15 +45,22 @@ fn int_of(doc: &Document, d: &Dictionary, k: &[u8]) -> Option<i64> {
     d.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok())
 }
 
+/// Name given to a `/Filter` entry that is not a name: kept in its place (so every filter stays
+/// paired with its `/DecodeParms`) and never a supported filter, so the image is left alone.
+pub const UNREADABLE_FILTER: &str = "unreadable /Filter entry";
+
+/// The image's filters in order. An entry that is not a name (or a `/Filter` that is neither a
+/// name nor an array) becomes [`UNREADABLE_FILTER`] instead of disappearing: dropping it would
+/// shift the `/DecodeParms` of the next filters or read compressed bytes as samples.
 pub fn filters(doc: &Document, d: &Dictionary) -> Vec<String> {
+    let name = |o: &Object| match o {
+        Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
+        _ => UNREADABLE_FILTER.to_string(),
+    };
     match d.get(b"Filter").ok().map(|o| deref(doc, o)) {
-        Some(Object::Name(n)) => vec![String::from_utf8_lossy(n).into_owned()],
-        Some(Object::Array(a)) => a
-            .iter()
-            .filter_map(|x| deref(doc, x).as_name().ok())
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .collect(),
-        _ => vec![],
+        None | Some(Object::Null) => vec![],
+        Some(Object::Array(a)) => a.iter().map(|x| name(deref(doc, x))).collect(),
+        Some(o) => vec![name(o)],
     }
 }
 
@@ -161,30 +168,41 @@ pub fn unsupported_pixel_format_with_mask(
 /// image's own pixels: same size, readable, and opaque exactly where the image prints ink
 /// (a "bitmap with transparent white", as exported by layout programs: black pixels opaque,
 /// white ones show what is under). Resampling or lightening the image then only needs the
-/// same pixels as the mask. Any other mask (another size, soft edges, other shapes) is not.
-pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceInfo>) -> Option<Stream> {
+/// same pixels as the mask. Any other mask (another size, soft edges, other shapes) is not
+/// (`Ok(None)`). An image or mask whose pixels cannot be read is an error, never taken for an
+/// independent mask: damaged data stops the job like any damaged image.
+pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceInfo>) -> Result<Option<Stream>, ExtractError> {
     let d = &image.dict;
     let int = |d: &Dictionary, k: &[u8]| d.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok());
     if matches!(d.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()), Some(true)) || int(d, b"BitsPerComponent") != Some(1) {
-        return None;
+        return Ok(None);
     }
     // one sample per pixel (several channels at 1 bit are not bitmaps here)
     if cs.is_some_and(|c| c.indexed.is_none() && c.components > 1) {
-        return None;
+        return Ok(None);
     }
-    let mask = d.get(b"Mask").ok().map(|o| deref(doc, o))?.as_stream().ok()?;
+    let Some(mask) = d.get(b"Mask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_stream().ok()) else {
+        return Ok(None);
+    };
     let md = &mask.dict;
     let is_mask = matches!(md.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()), Some(true));
     if !is_mask || int(md, b"Width") != int(d, b"Width") || int(md, b"Height") != int(d, b"Height") {
-        return None;
+        return Ok(None);
     }
     if unsupported_pixel_format(doc, md, true, true, 1, None).is_some() || unsupported_pixel_format(doc, d, true, false, 1, cs).is_some_and(|u| u != "Mask") {
-        return None;
+        return Ok(None);
     }
-    let img = bitmap(doc, image, cs, false).ok()?;
-    let msk = bitmap(doc, mask, None, true).ok()?;
+    let img = match bitmap(doc, image, cs, false) {
+        Err(ExtractError::Unsupported(_)) => return Ok(None),
+        r => r?,
+    };
+    let msk = match bitmap(doc, mask, None, true) {
+        Err(ExtractError::Unsupported(_)) => return Ok(None),
+        Err(e) => return Err(ExtractError::Damaged(format!("its /Mask: {e}"))),
+        Ok(m) => m,
+    };
     if (img.width, img.height) != (msk.width, msk.height) || img.width == 0 {
-        return None;
+        return Ok(None);
     }
     // `photometric` says which bit is ink (image) / painted (mask): same → equal bits, else complementary
     let flip = if img.photometric == msk.photometric { 0x00u8 } else { 0xFF };
@@ -194,13 +212,13 @@ pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceIn
     for y in 0..img.height as usize {
         let (a, b) = (&img.data[y * bpr..(y + 1) * bpr], &msk.data[y * bpr..(y + 1) * bpr]);
         if a[..full].iter().zip(&b[..full]).any(|(x, m)| x ^ flip != *m) {
-            return None;
+            return Ok(None);
         }
         if tail != 0 && ((a[full] ^ flip) & tail) != (b[full] & tail) {
-            return None;
+            return Ok(None);
         }
     }
-    Some(mask.clone())
+    Ok(Some(mask.clone()))
 }
 
 /// The stencil `/Mask` for new pixels of an image whose mask follows its ink: the same
@@ -729,5 +747,36 @@ mod tests {
         let mut flat = page;
         flat[250 * w..350 * w].iter_mut().for_each(|v| *v = 140);
         assert!(is_grayscale_line_art_pixels(&flat, w));
+    }
+
+    /// A /Filter entry that is not a name stays in its place (the next filters keep their
+    /// /DecodeParms) and makes the image unsupported, never unfiltered.
+    #[test]
+    fn unreadable_filter_entry_is_kept_in_place() {
+        let doc = Document::with_version("1.5");
+        let d = dictionary! { "Filter" => vec![Object::Integer(7), Object::Name(b"FlateDecode".to_vec())] };
+        assert_eq!(filters(&doc, &d), vec![UNREADABLE_FILTER.to_string(), "FlateDecode".to_string()]);
+        let single = dictionary! { "Filter" => Object::Integer(7) };
+        assert_eq!(filters(&doc, &single), vec![UNREADABLE_FILTER.to_string()]);
+        assert!(filters(&doc, &dictionary! { "Filter" => Object::Null }).is_empty());
+        let img = dictionary! { "Width" => 8, "Height" => 1, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray",
+            "Filter" => vec![Object::Integer(7), Object::Name(b"FlateDecode".to_vec())] };
+        assert!(unsupported_pixel_format(&doc, &img, true, false, 1, Some(&cs("DeviceGray"))).is_some());
+    }
+
+    /// A /Mask that follows the ink but whose data is damaged is an error, not an independent mask.
+    #[test]
+    fn damaged_mask_is_an_error() {
+        let mut doc = Document::with_version("1.5");
+        let mask = doc.add_object(Stream::new(
+            dictionary! { "Width" => 8, "Height" => 2, "ImageMask" => true, "Filter" => "FlateDecode" },
+            b"not zlib at all".to_vec(),
+        ));
+        let image = Stream::new(dictionary! { "Width" => 8, "Height" => 2, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Mask" => mask }, vec![0x0F, 0xF0]);
+        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray"))), Err(ExtractError::Damaged(_))));
+        // the same mask, readable and equal to the ink: follows it
+        let good = doc.add_object(Stream::new(dictionary! { "Width" => 8, "Height" => 2, "ImageMask" => true }, vec![0x0F, 0xF0]));
+        let image = Stream::new(dictionary! { "Width" => 8, "Height" => 2, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Mask" => good }, vec![0x0F, 0xF0]);
+        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray"))), Ok(Some(_))));
     }
 }

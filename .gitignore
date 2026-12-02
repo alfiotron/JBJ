@@ -19,3 +19,9 @@ GEMINI.md
 .aider*
 .impeccable/
 .legato/
+
+# licence tooling: build output; private keys and the licence register never go in the repository
+crates/*/target/
+tools/*/target/
+*.jbjlic
+*.key

@@ -6,20 +6,18 @@
 <meta name="color-scheme" content="light dark">
 <title>JBJ</title>
 <link rel="stylesheet" href="/src/styles.css">
-<script>if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add("mac");</script>
+<script>if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add("mac");
+if ("__TAURI_INTERNALS__" in window) document.documentElement.classList.add("native");</script>
 </head>
 <body>
 <h1 class="vh">JBJ</h1>
 <div class="win">
   <aside>
     <div class="titlebar-space" data-tauri-drag-region></div>
-    <div class="side">
+    <div class="side" id="manualSide">
       <h2 class="sec" data-i18n="side.printer">Stampante</h2>
       <div class="group">
-        <div class="row" style="display:block">
-          <select class="pop wide" id="printer" data-i18n-aria="side.printer"></select>
-        </div>
-        <div class="row"><span class="sub" style="font-size:12px" id="printerDpi"></span><button class="link" id="managePrinters" data-i18n="side.manage">Gestisci…</button></div>
+        <div class="row row-pop"><select class="pop wide" id="printer" data-i18n-aria="side.printer"></select></div>
       </div>
 
       <h2 class="sec" data-i18n="side.resampling">Ricampionamento</h2>
@@ -27,7 +25,7 @@
         <label class="row"><span data-i18n="opt.resize">Ridimensiona immagini</span> <input type="checkbox" class="switch" data-key="enableResize" data-kind="bool"></label>
         <div class="row"><span data-i18n="opt.algorithm">Algoritmo</span>
           <select class="pop" data-i18n-aria="opt.algorithm" data-key="algorithm">
-            <option value="copydot" data-i18n="algo.copydot">Copydot Toolkit</option>
+            <option value="copydot" data-i18n="algo.copydot">JBJ area coverage</option>
             <option value="mitchell" data-i18n="algo.mitchell">Mitchell</option>
             <option value="lanczos" data-i18n="algo.lanczos">Lanczos</option>
             <option value="bicubic" data-i18n="algo.bicubic">Bicubico</option>
@@ -45,31 +43,40 @@
 
       <h2 class="sec" data-i18n="side.blacks">Neri pieni</h2>
       <div class="group">
-        <label class="row"><span><span data-i18n="opt.lighten">Retino blue noise</span><span class="sub" data-i18n="opt.lighten.sub"></span></span><input type="checkbox" class="switch" data-key="lightenSolidBlacks" data-kind="bool"></label>
-        <div class="row"><span data-i18n="opt.coverage">Copertura</span> <span><input class="num" type="number" min="1" max="100" step="1" data-key="blackCoverage" data-kind="pct" data-needs="lightenSolidBlacks" data-i18n-aria="opt.coverage"><span class="unit">%</span></span></div>
-        <label class="row"><span><span data-i18n="opt.kink">Inchiostro K</span><span class="sub" data-i18n="opt.kink.sub"></span></span><input type="checkbox" class="switch" data-key="rewriteBlack" data-kind="bool"></label>
-        <div class="row"><span data-i18n="opt.kvalue">Valore K</span> <span><input class="num" type="number" min="10" max="100" step="5" data-key="maskBlackLevel" data-kind="pct" data-needs="rewriteBlack" data-i18n-aria="opt.kvalue"><span class="unit">%</span></span></div>
-        <label class="row"><span><span data-i18n="opt.devicegray">Converti in DeviceGray</span><span class="sub" data-i18n="opt.devicegray.sub"></span></span><input type="checkbox" class="switch" data-key="deviceGray" data-kind="bool"></label>
+        <label class="row" data-i18n-title="opt.lighten.sub"><span data-i18n="opt.lighten"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.lighten" data-key="lightenSolidBlacks" data-kind="bool" data-i18n-title="opt.lighten.sub"><span class="inline-num"><input class="num" type="number" min="1" max="100" step="1" data-key="blackCoverage" data-kind="pct" data-needs="lightenSolidBlacks" data-i18n-aria="opt.coverage" data-i18n-title="opt.coverage"><span class="unit" aria-hidden="true">%</span></span></span></label>
+        <label class="row" data-i18n-title="opt.kink.sub"><span data-i18n="opt.kink"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.kink" data-key="rewriteBlack" data-kind="bool" data-i18n-title="opt.kink.sub"><span class="inline-num"><input class="num" type="number" min="10" max="100" step="5" data-key="maskBlackLevel" data-kind="pct" data-needs="rewriteBlack" data-i18n-aria="opt.kvalue" data-i18n-title="opt.kvalue"><span class="unit" aria-hidden="true">%</span></span></span></label>
+        <label class="row" data-i18n-title="opt.devicegray.sub"><span data-i18n="opt.devicegray"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.devicegray" data-key="deviceGray" data-kind="bool" data-i18n-title="opt.devicegray.sub"></span></label>
       </div>
 
-      <h2 class="sec" data-i18n="side.page">Pagina</h2>
+      <h2 class="sec" data-i18n="side.pageCheck">Pagina e verifica</h2>
       <div class="group">
-        <label class="row"><span><span data-i18n="opt.trim">Togli immagini fuori taglio</span><span class="sub" data-i18n="opt.trim.sub"></span></span><input type="checkbox" class="switch" data-key="enableRemoveStrips" data-kind="bool"></label>
-        <label class="row"><span><span data-i18n="opt.gray">Grigi che sono tratto</span><span class="sub" data-i18n="opt.gray.sub"></span></span><input type="checkbox" class="switch" data-key="grayscale" data-kind="bool"></label>
-      </div>
-
-      <h2 class="sec" data-i18n="side.conformance">Conformità</h2>
-      <div class="group">
-        <label class="row"><span><span data-i18n="opt.conformance">Verifica conformità</span><span class="sub" data-i18n="opt.conformance.sub"></span></span><input type="checkbox" class="switch" data-key="conformanceCheck" data-kind="bool"></label>
+        <label class="row" data-i18n-title="opt.trim.sub"><span data-i18n="opt.trim"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.trim" data-key="enableRemoveStrips" data-kind="bool" data-i18n-title="opt.trim.sub"></span></label>
+        <label class="row" data-i18n-title="opt.gray.sub"><span data-i18n="opt.gray"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.gray" data-key="grayscale" data-kind="bool" data-i18n-title="opt.gray.sub"></span></label>
+        <label class="row" data-i18n-title="opt.conformance.sub"><span data-i18n="opt.conformance"></span><span class="row-end"><input type="checkbox" class="switch" data-i18n-aria="opt.conformance" data-key="conformanceCheck" data-kind="bool" data-i18n-title="opt.conformance.sub"></span></label>
       </div>
       <p class="hint"><span data-i18n="side.hint">Valori di dettaglio in</span> <button class="link" id="openSettingsBlacks" data-i18n="side.hint.link">Impostazioni</button> <span id="settingsShortcut">(⌘,)</span></p>
     </div>
+
+    <nav class="side hot-side" id="hotSide" data-i18n-aria="hot.title" hidden>
+      <div class="hot-source" id="hotSource" role="list"></div>
+      <div class="tablebar hot-source-actions">
+        <button id="hotAdd" data-i18n-title="hot.add" data-i18n-aria="hot.add">+</button>
+        <button id="hotRemove" data-i18n-title="hot.remove" data-i18n-aria="hot.remove" disabled>−</button>
+      </div>
+    </nav>
   </aside>
 
   <section class="content" id="content">
     <header class="toolbar" data-tauri-drag-region>
       <img class="brand-icon" src="/src/assets/app-icon.svg" width="28" height="28" alt="">
       <div class="title"><b id="docTitle">JBJ</b><small id="docStatus"></small></div>
+
+      <div class="hot-tabs" role="tablist" data-i18n-aria="hot.views">
+        <button type="button" id="tabManual" role="tab" aria-controls="manualMain" aria-selected="true"><span data-i18n="hot.manual">Manuale</span></button>
+        <button type="button" id="tabHot" role="tab" aria-controls="hotMain" aria-selected="false" tabindex="-1">
+          <span data-i18n="hot.title">Hot Folder</span><span id="hotIndicator" class="hot-indicator" aria-hidden="true" hidden></span><span id="hotIndicatorLabel" class="vh"></span>
+        </button>
+      </div>
       <span class="spacer" data-tauri-drag-region></span>
       <button class="tbtn" id="btnOpen" data-i18n-title="tb.open" data-i18n-aria="tb.open">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
@@ -82,11 +89,13 @@
       </button>
       <button class="btn" id="btnStop" disabled data-i18n="tb.stop">Interrompi</button>
       <button class="btn primary big" id="btnStart" disabled data-i18n="tb.start">Avvia</button>
+      <button class="btn" id="hotStop" data-i18n="tb.stop" disabled hidden>Interrompi</button>
+      <button class="btn" id="hotPause" disabled hidden></button>
     </header>
 
     <p class="banner" id="banner" role="status" hidden></p>
 
-    <div class="main">
+    <div class="main" id="manualMain" role="tabpanel" aria-labelledby="tabManual">
       <div class="doc empty" id="doc">
         <div class="thumb" aria-hidden="true"></div>
         <div>
@@ -99,10 +108,15 @@
         <button class="btn" id="btnChange" hidden data-i18n="doc.change">Cambia…</button>
       </div>
 
-      <div class="card" role="status" aria-live="polite">
-        <div class="prog-head"><b id="progTitle"></b><span id="progPct"></span></div>
-        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progBar"><i></i></div>
-        <div class="prog-foot"><span id="progLeft"></span><span id="progRight"></span></div>
+      <div class="card">
+        <div role="status" aria-live="polite">
+          <div class="prog-head"><b id="progTitle"></b><span id="progPct"></span></div>
+          <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progBar"><i></i></div>
+          <div class="prog-foot"><span id="progLeft"></span><span id="progRight"></span></div>
+        </div>
+        <div class="hot-blocked" id="hotBlocked" hidden>
+          <span id="hotBlockedText" role="status"></span> <button class="link hot-link" id="hotManualPause" data-i18n="hot.pause"></button>
+        </div>
       </div>
 
       <div class="card" style="padding:0">
@@ -128,11 +142,75 @@
           <p class="hint" id="planMore" hidden></p>
         </details>
       </div>
+      <p class="hot-empty" id="hotManualEmpty"><button class="link hot-link" id="hotConfigure" data-i18n="hot.configure"></button></p>
+      <section class="card hot-card" id="hotManualCard" aria-labelledby="hotManualTitle" hidden>
+        <h2 id="hotManualTitle" data-i18n="hot.title"></h2>
+        <ul class="hot-list" id="hotManualFolders"></ul>
+        <div id="hotManualProgress" aria-live="polite" hidden></div>
+      </section>
+    </div>
+
+    <div class="main hot-main" id="hotMain" role="tabpanel" aria-labelledby="tabHot" hidden>
+      <!-- Activity: what all hot folders are doing -->
+      <div class="hot-pane" id="hotActivityPane">
+        <h2 class="hot-pane-title" data-i18n="hot.activity"></h2>
+        <section class="card hot-card" aria-labelledby="hotWorkTitle">
+          <h3 id="hotWorkTitle" data-i18n="hot.processing"></h3>
+          <div id="hotProgress" aria-live="polite"></div>
+          <ul class="phases hot-phases" id="hotPhases" hidden></ul>
+        </section>
+        <section class="card hot-card" aria-labelledby="hotQueueTitle">
+          <h3 id="hotQueueTitle" data-i18n="hot.queue"></h3>
+          <p class="hot-empty" id="hotQueueEmpty" data-i18n="hot.queue.empty"></p>
+          <ol class="hot-list" id="hotQueue"></ol>
+        </section>
+        <section class="card hot-card" aria-labelledby="hotHistoryTitle">
+          <div class="hot-card-head">
+            <h3 id="hotHistoryTitle" data-i18n="hot.recent"></h3>
+            <button class="link" id="hotClear" data-i18n="hot.clear" disabled></button>
+          </div>
+          <p class="hot-empty" id="hotHistoryEmpty" data-i18n="hot.recent.empty"></p>
+          <ul class="hot-list" id="hotHistory"></ul>
+        </section>
+        <p class="hot-footer" id="hotFooter"></p>
+      </div>
+
+      <!-- One hot folder: its folders at a glance, then its options -->
+      <div class="hot-pane" id="hotFolderPane" hidden>
+        <div id="hotOptions">
+          <header class="hot-head">
+            <span class="hot-head-icon" aria-hidden="true"></span>
+            <div class="hot-head-text">
+              <h2 id="hotFolderTitle"></h2>
+              <button class="hot-path" id="hotFolderPath" type="button"></button>
+            </div>
+            <label class="hot-head-switch"><span data-i18n="hot.enabled"></span><input class="switch" type="checkbox" role="switch" data-key="enabled" data-kind="bool"></label>
+          </header>
+          <section class="card hot-route" id="hotRoute" aria-labelledby="hotRouteTitle"></section>
+          <div class="hot-form" id="hotForm">
+            <h3 class="sec" data-i18n="hot.general"></h3>
+            <div class="group">
+              <label class="row"><span data-i18n="hot.name"></span><input class="num text" data-key="name" spellcheck="false"></label>
+              <div class="row">
+                <span data-i18n="hot.folder"></span>
+                <button class="btn" id="hotChange" data-i18n="hot.changeFolder"></button>
+              </div>
+              <label class="row"><span><span data-i18n="hot.prefix"></span><span class="sub" data-i18n="hot.prefix.sub"></span></span><input class="num text" id="hotPrefix" data-key="outputPrefix" spellcheck="false"></label>
+              <label class="row"><span data-i18n="side.printer"></span><select class="pop" id="hotPrinter" data-i18n-aria="side.printer"></select></label>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="drop" aria-hidden="true" data-i18n="doc.drop"></div>
   </section>
 </div>
+<template id="hotProgressTemplate">
+  <div class="prog-head"><b></b><span></span></div>
+  <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+  <div class="prog-foot"><span></span><span></span></div>
+</template>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

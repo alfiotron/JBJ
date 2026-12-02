@@ -1,6 +1,6 @@
 # Controlli di sicurezza dell’uscita — come funzionano oggi
 
-Documento di riferimento tecnico (versione 0.2.42). Descrive i controlli che JBJ esegue prima di consegnare il PDF elaborato: quelli **sempre attivi** e la **Verifica di conformità** opzionale. Per l’operatore la spiegazione è in `GUIDA_UTENTE.md`; la storia delle decisioni è in `PORTING.md`.
+Documento di riferimento tecnico (versione 0.2.43). Descrive i controlli che JBJ esegue prima di consegnare il PDF elaborato: quelli **sempre attivi** e la **Verifica di conformità** opzionale. Per l’operatore la spiegazione è in `GUIDA_UTENTE.md`; la storia delle decisioni è in `PORTING.md`.
 
 Regola generale: **fail-fast**. Se un controllo non passa, JBJ non scrive nessun PDF (il file temporaneo viene cancellato) e indica la pagina e il motivo; i dettagli vanno in `jbj.log`. Le uniche eccezioni sono le pagine che JBJ lascia **intatte al byte** di proposito (vedi sotto): non bloccano il libro, vengono segnalate e i controlli verificano che restino identiche.
 
@@ -12,9 +12,10 @@ flowchart TD
     B --> C["Riscrittura pagine, potatura oggetti"]
     C --> D["Autocontrollo prima del salvataggio"]
     D --> E{"Verifica di conformità attiva?"}
-    E -- "Sì" --> F["Verifica a blocchi di 8 pagine (hayro)"]
-    E -- "No (predefinito)" --> G
+    E -- "Sì" --> F["Verifica a blocchi di 8 pagine (hayro, 144 dpi)"]
+    E -- "No (predefinito)" --> P["Controllo di presenza (hayro, 72 dpi)"]
     F --> G["Scrittura del file temporaneo &lt;uscita&gt;.jbjtmp, fsync"]
+    P --> G
     G --> H["Controllo strutturale: rilettura dal disco"]
     H --> I["Rinomina al nome definitivo"]
 ```
@@ -26,7 +27,7 @@ La scansione lascia una pagina com’è, invece di elaborarla o di fermare il li
 - **Formato 1 bit non supportato** sulla pagina (per esempio JBIG2, 1 bit a più componenti): `ScanResult::untouched_pages`.
 - **Contenuto illeggibile**: sintassi anomala nel flusso dei contenuti, filtro sconosciuto o guasto (anche su un’immagine in linea di cui non si trova la fine), nella pagina o in un modulo / pattern che disegna: `ScanResult::unreadable_pages`. Tutto ciò che le risorse della pagina possono raggiungere (immagini, moduli, pattern, anche ereditati o annidati) viene protetto, perché la parte non letta potrebbe disegnarlo: se è condiviso con una pagina leggibile, quella usa una copia elaborata.
 
-Restano invece bloccanti le **immagini danneggiate o troncate**: JBJ non può garantire il risultato di un’immagine che non riesce a leggere.
+Restano invece bloccanti le **immagini danneggiate o troncate**, comprese le maschere `/Mask` che seguono l’inchiostro dell’immagine (`extract::mask_follows_ink` distingue «segue l’immagine», «indipendente» ed errore): JBJ non può garantire il risultato di un’immagine che non riesce a leggere. Una voce di `/Filter` che non è un nome resta al suo posto come filtro sconosciuto (`extract::UNREADABLE_FILTER`): l’immagine è lasciata com’è, mai letta come se non fosse compressa.
 
 ## Controlli sempre attivi
 
@@ -53,6 +54,29 @@ Il file temporaneo viene riletto **dal disco**: con lopdf e con lo stesso scanne
 - **stesse pagine illeggibili** dell’originale: nessuna pagina diventa illeggibile per colpa della riscrittura.
 
 Il controllo è rapido (legge la struttura, non i pixel). Se fallisce: errore `structure`, file temporaneo cancellato.
+
+### 4. Controllo di presenza (con la Verifica di conformità spenta)
+Non è un controllo di qualità: verifica che ogni immagine ricampionata sia **nel PDF, al suo posto, leggibile e visibile** (`conform::verify_presence_report`, stesso motore della verifica: originale indicizzato, blocchi di 8 pagine, `orig_nb` / `orig_exp` / `out_nb` / `out`). Solo le pagine con immagini ricampionate, rese a **72 dpi** (`PRESENCE_SCALE`). Per ogni disegno sostituito, sul suo riquadro, su pixel da 72 dpi (celle più grandi oltre 512 pixel di lato):
+- **cambiamento** che l’immagine porta alla pagina: originale atteso − pagina senza l’immagine, uscita − pagina senza l’immagine, con segno (positivo dove stampa, negativo dove un’immagine opaca o una maschera bianca schiarisce ciò che ha sotto). La **visibilità** è la media del valore assoluto;
+- **disegni sovrapposti**: un disegno che si sovrappone a un altro ricampionato della stessa pagina si confronta con la pagina senza **quella sola** immagine (documenti in più per blocco, solo per questi casi; il lavoro marca ogni nuova immagine con l’originale che sostituisce, `ConformancePlan::out_xobjects_of`). Con la pagina senza tutte le immagini, un segno sottile sopra una trama poteva sparire senza allarme (provato);
+- l’originale **non mostra niente** (visibilità sotto **0,02**): nulla da giudicare; se l’uscita invece mostra qualcosa (oltre **0,05**) il disegno è **non verificabile**: un’immagine bianca uscita stampata e un originale che hayro non sa disegnare (risorse ereditate che non segue) sono indistinguibili dai render. Non ferma il lavoro: la pagina va nel riepilogo, in arancione, da controllare a vista;
+- **sparita, coperta o vuota**: visibilità dell’uscita sotto metà del minimo che le impostazioni del nero possono lasciare (K, DeviceGray, retino);
+- **zone** (fino a 4×4, almeno 8 celle di lato): ogni zona con abbastanza visibilità d’origine deve conservarne almeno il **25 %** del minimo consentito (`PRESENCE_ZONE_KEEP`). Vale anche per il tratto troppo fine o i retini troppo uniformi per avere una forma a 72 dpi;
+- **immagine uniforme a 72 dpi**: solo la visibilità (non oltre 1,5 volte il massimo consentito);
+- **poco contrasto rimasto**: se l’uscita ha visibilità sotto **0,04** e meno di un quarto di quella dell’originale (K 10 % con il retino lascia pochi livelli di grigio a 72 dpi), la forma non si confronta: valgono i controlli di visibilità;
+- **forma** (con il retino i valori sono saturati alla copertura: sopra di essa tutto è nero pieno, perché il retino schiarisce i pieni ma non i bordi dei bianchi sottili e a 72 dpi può invertire il chiaroscuro): **correlazione** (NCC) almeno **0,5** (`PRESENCE_NCC_MIN`), negativa = invertita; l’uscita si adatta all’originale come `k·orig + b`; le celle **interne** (lei e le sue 8 vicine chiaramente inchiostrate) che perdono più di metà del contrasto atteso sono perse, da **16 celle** e dal **5 %** delle interne. (Un confronto per zona sul contrasto è stato tolto: con K basso un’immagine opaca su un fondo grigio inverte legittimamente il chiaroscuro rispetto al fondo; i pezzi mancanti li vedono le zone di visibilità.)
+
+Se fallisce: errore `presence` (pagina e misure nel log; con Debug `Page_<n>_presenza_{orig,out,diff}.tif`). Il motore non riesce a girare: `presenceInternal`. I thread di rendering (fino a 4) restano entro metà del budget del motore: hayro decodifica ogni bitmap a piena risoluzione qualunque sia la scala.
+
+**Costi misurati** (MacBook 16 GB): SPY×FAMILY 3 a 812,8 dpi, 181 pagine: **2,6 s**; HOMUNCULUS 8 a 1200 dpi, 218 pagine tutte ricampionate: **11,1 s** su 40 s (senza: 30 s), picco di memoria **2,97 GB** (senza: 1,76 GB). Per pagina: 60–80 ms per rendere un originale, 20–280 ms per l’uscita (1625,6 dpi).
+
+Sul **corpus reale** (10 libri, a 1200 dpi, a 812,8 dpi con retino + K 85 % + DeviceGray, e a 1200 dpi con retino 50 % + K 10 %): **30/30** esecuzioni passano, nessuna pagina non verificabile, correlazione più bassa **0,968**.
+
+**Difetto vero trovato**: con K 10 % il frontespizio di GK60 (palette sopra una separazione `Black` con alternativo a soglia `t ≤ 0,5 → niente`) spariva dal PDF, anche nel rendering di macOS; con K 50 % restava pieno. Da allora la tinta di una separazione `Black` si cambia solo se il suo alternativo segue la tinta (`conform::separation_black_follows_tint`, provato con hayro su cinque tinte contro `0 0 0 t k` e `1−t g`); altrimenti `color::Space::SepBlackStep`: resta nero per il retino e DeviceGray, il valore K non si applica.
+
+**Limite**: un’immagine che a 72 dpi è indistinguibile da ciò che ha sotto (retino chiaro uniforme su una tinta dello stesso tono) non si giudica; se manca del tutto la ferma il controllo strutturale.
+
+Prove: `tests/presence.rs` (verifica spenta). Rifiutati: disegno mancante, coperto da un riquadro, pixel bianchi, invertiti, capovolti, toppa del 50 %, metà inferiore bianca, disegno spostato di 30 pt; retino uniforme mancante o vuoto; maschera bianca su nero resa trasparente; tratto fine (fitto e rado) con toppa o metà bianca; immagine quasi tutta nera con toppa o metà bianca; segno sottile sopra una trama, ricampionati tutti e due, reso trasparente. Non verificabile: immagine bianca uscita stampata. Passano: Copydot, Mitchell, 1625,6 dpi, retino 50 % + K 10 % + DeviceGray, K 99 %, nero opaco su tinta a K 10 % (anche con DeviceGray), immagine quasi nera con retino 50 %.
 
 ## Verifica di conformità (opzionale)
 

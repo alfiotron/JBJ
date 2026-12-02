@@ -78,6 +78,22 @@ pub struct Summary {
     pub has_signature: bool,
     /// Pages compared by the conformance check (0 when it is off or nothing changed).
     pub verified_pages: usize,
+    /// Pages whose resampled images passed the presence check (0 when the conformance check ran instead).
+    pub presence_pages: usize,
+    /// Pages with a resampled image the presence check could not verify (to check by hand).
+    pub presence_unverified_pages: Vec<u32>,
+}
+
+impl Summary {
+    /// Something in the PDF was left as it was or could not be checked: pages to look at by hand.
+    pub fn has_warnings(&self) -> bool {
+        !self.untouched_pages.is_empty()
+            || !self.unreadable_pages.is_empty()
+            || !self.presence_unverified_pages.is_empty()
+            || self.left_unsupported > 0
+            || self.inline_images > 0
+            || self.special_bitmaps > 0
+    }
 }
 
 #[derive(Debug)]
@@ -103,6 +119,9 @@ pub struct JobInput<'a> {
     pub input: PathBuf,
     pub output: PathBuf,
     pub settings: &'a Settings,
+    /// Hot folders: when nothing needs to change, the original is copied byte for byte (no
+    /// re-save), so an already conforming PDF reaches OUT exactly as it arrived.
+    pub copy_if_unchanged: bool,
 }
 
 fn params_for(s: &Settings, img: &PlacedImage, debug: bool) -> Params {
@@ -183,6 +202,34 @@ pub enum Fault {
     ShiftDraw(f64, f64),
     /// The new draw not written at all.
     DropDraw,
+    /// An opaque white box painted over the new draw at the end of its page (a z-order slip).
+    CoverDraw,
+    /// New pixels: the lower half all paper (a truncated decode, a lost strip).
+    BlankHalf,
+    /// As [`Fault::BlankPixels`], on the smallest resampled bitmap of the page.
+    BlankSmallest,
+}
+
+/// Key tagging a new image with the original it replaces (`[num gen]`), until renumbering.
+const ORIG_MARK: &[u8] = b"JBJOrigMark";
+
+/// Test fault [`Fault::CoverDraw`]: one more content stream at the end of the page, painting
+/// opaque white over the bounding box of the draw (default user space of the page).
+fn cover_draw(doc: &mut lopdf::Document, img: &PlacedImage) -> Result<(), String> {
+    let r = crate::pdf::geom::Rect::placed(Affine::from_array(img.matrix));
+    let ops = format!("q 1 g {} {} {} {} re f Q", r.min_x, r.min_y, r.max_x - r.min_x, r.max_y - r.min_y);
+    let sid = doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), ops.into_bytes()));
+    // the objects may have been renumbered since the scan: find the page by its number
+    let page_id = *doc.get_pages().get(&img.page).ok_or("page not found")?;
+    let page = doc.get_dictionary_mut(page_id).map_err(|e| e.to_string())?;
+    let mut contents = match page.get(b"Contents") {
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(o) => vec![o.clone()],
+        Err(_) => Vec::new(),
+    };
+    contents.push(Object::Reference(sid));
+    page.set("Contents", contents);
+    Ok(())
 }
 
 /// Where [`run_with_fault`] injects its fault: the largest resampled 1-bit image of `page`.
@@ -207,7 +254,12 @@ impl Fault {
                     }
                 }
             }
-            Fault::BlankPixels => bm.data = tiff::Bitmap::blank(w, h, bm.photometric).data,
+            Fault::BlankPixels | Fault::BlankSmallest => bm.data = tiff::Bitmap::blank(w, h, bm.photometric).data,
+            Fault::BlankHalf => {
+                let blank = tiff::Bitmap::blank(w, h, bm.photometric).data;
+                let from = (h as usize / 2) * bpr;
+                bm.data[from..].copy_from_slice(&blank[from..]);
+            }
             Fault::ShiftPixels(n) => {
                 let old = bm.clone();
                 for y in 0..h {
@@ -226,7 +278,7 @@ impl Fault {
                     }
                 }
             }
-            Fault::ShiftDraw(..) | Fault::DropDraw => {}
+            Fault::ShiftDraw(..) | Fault::DropDraw | Fault::CoverDraw => {}
         }
     }
 }
@@ -247,7 +299,7 @@ fn color_plan(img: &PlacedImage, s: &Settings) -> (ImageColor, Option<FillChange
     }
     let level = s.mask_black_level;
     // "Inchiostro K", independent of the blue-noise holes: both can apply to the same image
-    let recolor = s.rewrite_black && level < 0.99 && img.needs_black_change;
+    let recolor = s.rewrites_black() && img.needs_black_change;
     let dg = s.device_gray && img.needs_device_gray;
     if img.is_stencil {
         let fill = if dg {
@@ -326,7 +378,7 @@ fn image_action_sig(img: &PlacedImage, s: &Settings, has_mask: bool) -> Option<I
         return None;
     }
     let holes = has_mask && s.lighten_solid_blacks && s.black_coverage < 1.0 && img.needs_black_change && img.holes_ok;
-    let recolor_gray_mask = !img.bitmap && s.rewrite_black && s.mask_black_level < 0.99 && img.needs_black_change;
+    let recolor_gray_mask = !img.bitmap && s.rewrites_black() && img.needs_black_change;
     let active_overprint = !img.bitmap && img.active_overprint;
     let (img_color, fill) = color_plan(img, s);
     let page_res_x_milli = (img.page_res_x * 1000.0).round() as i64;
@@ -627,18 +679,15 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         scan::ScanError::Cancelled => JobError::Cancelled,
     })?;
     check()?;
-    // the conformance check needs the original as it is now: a skeleton and the place of every
-    // stream in the file, instead of loading the file a second time later
-    let mut orig_index = if s.conformance_check {
-        match crate::pdf::original::OriginalIndex::build(&doc, &job.input) {
-            Ok(i) => Some(i),
-            Err(e) => {
-                log.line(&format!("conformance: the original will be loaded again ({e})"));
-                None
-            }
+    // the checks before saving (conformance check, or the presence check when it is off) need
+    // the original as it is now: a skeleton and the place of every stream in the file, instead
+    // of loading the file a second time later
+    let mut orig_index = match crate::pdf::original::OriginalIndex::build(&doc, &job.input) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            log.line(&format!("checks before saving: the original will be loaded again if needed ({e})"));
+            None
         }
-    } else {
-        None
     };
 
     // ── 1b. find images (scan) ──
@@ -668,8 +717,10 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         result.overprint_skipped_dg
     ));
     let conform_on = s.conformance_check;
+    // the plan of what changed feeds the conformance check or, when it is off, the presence check
+    let plan_on = true;
     // progress weights (see `Progress`)
-    let (resample_span, rewrite_from, rewrite_span, save_from) = if conform_on { (55.0, 75.0, 8.0, 96.0) } else { (65.0, 85.0, 10.0, 95.0) };
+    let (resample_span, rewrite_from, rewrite_span, save_from) = if conform_on { (55.0, 75.0, 8.0, 96.0) } else { (62.0, 82.0, 8.0, 96.0) };
 
     // ── decide what is processed now ──
     let mut summary = Summary {
@@ -759,7 +810,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             continue;
         }
         let holes = has_any_mask && wants_holes(img);
-        let recolor_gray_mask = !img.bitmap && s.rewrite_black && s.mask_black_level < 0.99 && img.needs_black_change;
+        let recolor_gray_mask = !img.bitmap && s.rewrites_black() && img.needs_black_change;
         match img.action {
             Action::Remove => to_remove.push(i),
             Action::Resize if img.unsupported.is_none() => work.push(Work { index: i, resize: true, holes, fault: None }),
@@ -778,10 +829,10 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
 
     // test only: the fault goes to the largest resampled bitmap of its page
     let fault_target: Option<(usize, Fault)> = fault.and_then(|f| {
-        work.iter()
-            .filter(|w| w.resize && images[w.index].bitmap && images[w.index].page == f.page)
-            .max_by_key(|w| u64::from(images[w.index].resize_w) * u64::from(images[w.index].resize_h))
-            .map(|w| (w.index, f.fault))
+        let candidates = work.iter().filter(|w| w.resize && images[w.index].bitmap && images[w.index].page == f.page);
+        let size = |w: &&Work| u64::from(images[w.index].resize_w) * u64::from(images[w.index].resize_h);
+        let pick = if f.fault == Fault::BlankSmallest { candidates.min_by_key(size) } else { candidates.max_by_key(size) };
+        pick.map(|w| (w.index, f.fault))
     });
     if let Some((i, f)) = fault_target {
         log.line(&format!("TEST FAULT {f:?} on p.{} {}", images[i].page, images[i].object_name));
@@ -809,6 +860,27 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             Err(e @ extract::ExtractError::TooLarge(_)) => return Err(JobError::Failed("tooLarge", format!("page {page} image {name}: {e}"))),
             _ => {}
         }
+    }
+
+    // nothing to change: the original goes out as it is (hot folders), not saved again
+    if job.copy_if_unchanged && work.is_empty() && to_remove.is_empty() && in_place.is_empty() && form_swaps.is_empty() && cloned_forms.is_empty() {
+        if ends_with_eof(&job.input).unwrap_or(false) {
+            drop(doc);
+            drop(orig_index);
+            progress(Progress { phase: "save", done: 0, total: 1, percent: save_from });
+            check_space(out_dir, input_len + (1 << 20))?;
+            copy_unchanged(&job.input, &job.output, cancel)?;
+            progress(Progress { phase: "save", done: 1, total: 1, percent: 100.0 });
+            summary.output = job.output.display().to_string();
+            summary.output_size = std::fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0);
+            summary.seconds = t0.elapsed().as_secs_f64();
+            log.line(&format!(
+                "JOB done in {:.1}s: nothing to change, original copied byte for byte ({} unsupported left) → {} ({} bytes)",
+                summary.seconds, summary.left_unsupported, summary.output, summary.output_size
+            ));
+            return Ok(summary);
+        }
+        log.line("nothing to change, but the original does not end with %%EOF: saved again instead of copied");
     }
 
     let debug_dir = if debug {
@@ -1094,14 +1166,16 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     let mut conform_plan = ConformancePlan::default();
     let mut conform_local: HashMap<(OwnerRef, String, u32), Affine> = HashMap::new();
     let max_id_before_rewrite = doc.max_id;
-    if conform_on {
+    if plan_on {
         for p in &processed {
             conform_local.insert(draw_key(p.index), p.local);
         }
         // colour changed in place (K value, DeviceGray, stencil fill): same pixels, same place,
-        // checked by 2B like a replaced draw
-        for &i in &in_place {
-            conform_local.entry(draw_key(i)).or_insert(Affine::IDENTITY);
+        // checked by 2B like a replaced draw (the presence check looks at resampled images only)
+        if conform_on {
+            for &i in &in_place {
+                conform_local.entry(draw_key(i)).or_insert(Affine::IDENTITY);
+            }
         }
         let inv_by_key: HashMap<&str, &scan::FormInvocation> = result.form_invocations.iter().map(|f| (f.key.as_str(), f)).collect();
         // forms from the page down to an image's owner (None when a link is missing)
@@ -1148,6 +1222,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                 let ctm = Affine::from_array(img.matrix);
                 let rx = if img.page_res_x > 0.0 { img.res_x / img.page_res_x } else { 1.0 };
                 let ry = if img.page_res_y > 0.0 { img.res_y / img.page_res_y } else { 1.0 };
+                conform_plan.replaced_orig_xobjects.push(img.xobject_id);
                 conform_plan.replaced_images.push(ReplacedImageCheck {
                     page: img.page,
                     orig_ctm: img.matrix,
@@ -1216,6 +1291,13 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         if let Some(m) = p.mask.take() {
             let id = doc.add_object(m);
             p.main.dict.set("Mask", Object::Reference(id));
+        }
+        // which original image this new one replaces, found again after renumbering (presence
+        // check of overlapping draws); removed before saving
+        if plan_on {
+            if let Some(oid) = images[i].xobject_id {
+                p.main.dict.set(ORIG_MARK, vec![Object::Integer(i64::from(oid.0)), Object::Integer(i64::from(oid.1))]);
+            }
         }
         push(effective_owner[i], OwnerEntry::Image(i, OwnerItem::Replace(Box::new(p))), &mut by_owner);
     }
@@ -1384,7 +1466,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
     // images recoloured, grayscale residues; not forms) or recoloured in place. They are tagged
     // so their ids can be found again after renumbering, and untagged before saving.
     const CONFORM_MARK: &[u8] = b"JBJConformMark";
-    if conform_on {
+    if plan_on {
         let is_image = |o: &Object| {
             o.as_stream().ok().and_then(|st| st.dict.get(b"Subtype").ok()).and_then(|t| t.as_name().ok()) == Some(&b"Image"[..])
         };
@@ -1401,14 +1483,22 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         // close the gaps the dropped objects leave (no free xref entries / split /Index)
         doc.renumber_objects();
     }
-    if conform_on {
+    if plan_on {
         for (id, o) in doc.objects.iter_mut() {
             if let Ok(st) = o.as_stream_mut() {
                 if st.dict.remove(CONFORM_MARK).is_some() {
                     conform_plan.touched_out_xobjects.insert(*id);
                 }
+                if let Some(Object::Array(a)) = st.dict.remove(ORIG_MARK) {
+                    if let [Object::Integer(n), Object::Integer(g)] = a.as_slice() {
+                        conform_plan.out_xobjects_of.entry((*n as u32, *g as u16)).or_default().insert(*id);
+                    }
+                }
             }
         }
+    }
+    if let Some((i, Fault::CoverDraw)) = fault_target {
+        cover_draw(&mut doc, &images[i]).map_err(|e| JobError::Failed("rewrite", format!("test fault: {e}")))?;
     }
     verify_document_before_save(&doc, result.pages, &untouched_snapshots)?;
 
@@ -1473,12 +1563,73 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
                     ConformanceFailureKind::Overlay => "conformanceOverlay",
                     ConformanceFailureKind::Image => "conformanceImage",
                     ConformanceFailureKind::Removal => "conformanceRemoval",
+                    ConformanceFailureKind::Presence => "presence",
                 };
                 log.line(&format!("conformance check FAILED on page {} ({code}): {} — no PDF written", f.page, f.detail));
                 return Err(JobError::Failed(code, format!("{}: {}", f.page, f.detail)));
             }
         }
     }
+
+    // ── 3d. presence check (when the conformance check is off): every resampled image is in
+    //    the output, in its place, readable and visible (72 dpi renders, see conform.rs) ──
+    if !conform_on && !conform_plan.replaced_images.is_empty() {
+        check()?;
+        let t = Instant::now();
+        let mut pages: Vec<u32> = conform_plan.replaced_images.iter().map(|c| c.page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let total_pages = pages.len();
+        let presence_from = rewrite_from + rewrite_span;
+        progress(Progress { phase: "save", done: 0, total: total_pages, percent: presence_from });
+        let orig = match orig_index.take() {
+            Some(i) => conform::Original::Indexed(i),
+            None => conform::Original::Loaded(scan::load(&job.input).map_err(|e| match e {
+                scan::ScanError::Cancelled => JobError::Cancelled,
+                other => JobError::Failed("presenceInternal", format!("reload original: {other}")),
+            })?),
+        };
+        check()?;
+        let presence_progress = |done: usize, total: usize| {
+            progress(Progress { phase: "save", done, total, percent: presence_from + (save_from - presence_from) * done as f64 / total.max(1) as f64 });
+        };
+        match conform::verify_presence_report(orig, &doc, &conform_plan, s, debug_dir.is_some(), cancel, &presence_progress) {
+            Ok((n, metrics)) => {
+                for m in &metrics {
+                    log.detail(&format!("presence {m}"));
+                }
+                if let Some(worst) = metrics.iter().filter(|m| m.ncc.is_some()).min_by(|a, b| a.ncc.partial_cmp(&b.ncc).unwrap_or(std::cmp::Ordering::Equal)) {
+                    log.line(&format!("presence lowest correlation: {worst}"));
+                }
+                let mut unverified: Vec<u32> = metrics.iter().filter(|m| m.unverified).map(|m| m.page).collect();
+                unverified.dedup();
+                if !unverified.is_empty() {
+                    log.line(&format!("presence check: draws not verifiable on pages {unverified:?} (the original shows nothing in the render, the output does)"));
+                }
+                log.line(&format!("presence check passed: {n} page(s), {} draw(s) in {:.1}s", conform_plan.replaced_images.len(), t.elapsed().as_secs_f64()));
+                summary.presence_pages = n;
+                summary.presence_unverified_pages = unverified;
+            }
+            Err(ConformanceError::Cancelled) => return Err(JobError::Cancelled),
+            Err(ConformanceError::Internal(e)) => {
+                log.line(&format!("presence check could not run: {e}"));
+                return Err(JobError::Failed("presenceInternal", e));
+            }
+            Err(ConformanceError::Failed(f)) => {
+                if let (Some(dir), Some((orig, out, diff))) = (debug_dir.as_deref(), f.debug_images.as_ref()) {
+                    for (suffix, img) in [("orig", orig), ("out", out), ("diff", diff)] {
+                        if img.width > 0 && img.height > 0 {
+                            let path = dir.join(format!("Page_{}_presenza_{suffix}.tif", f.page));
+                            write_debug_bytes(&path, &tiff::write_gray(img.width, img.height, &img.pixels), log);
+                        }
+                    }
+                }
+                log.line(&format!("presence check FAILED on page {}: {} — no PDF written", f.page, f.detail));
+                return Err(JobError::Failed("presence", format!("{}: {}", f.page, f.detail)));
+            }
+        }
+    }
+    drop(orig_index);
 
     // ── 4. save (temporary file, then rename: a failed save never leaves half a PDF) ──
     progress(Progress { phase: "save", done: 0, total: 1, percent: save_from });
@@ -1589,6 +1740,54 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
         summary.seconds, summary.resampled, summary.removed, summary.lightened, summary.recolored, summary.device_gray, summary.left_unsupported, summary.shared, summary.output, summary.output_size
     ));
     Ok(summary)
+}
+
+/// True when the last bytes of the file, trailing whitespace aside, are `%%EOF`.
+fn ends_with_eof(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(1024)))?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail)?;
+    let end = tail.iter().rposition(|b| !matches!(b, b' ' | b'\r' | b'\n' | b'\t' | b'\x0c' | 0)).map_or(0, |i| i + 1);
+    Ok(tail[..end].ends_with(b"%%EOF"))
+}
+
+/// Copies `input` to `output` byte for byte through the temporary file: written, forced to
+/// disk, checked (same length, ends with `%%EOF`), then renamed.
+fn copy_unchanged(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<(), JobError> {
+    let tmp = temp_path(output);
+    let mut guard = TempGuard(Some(tmp.clone()));
+    let copied = (|| -> std::io::Result<()> {
+        let mut from = std::fs::File::open(input)?;
+        let src_len = from.metadata()?.len();
+        let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        std::io::copy(&mut from, &mut to)?;
+        to.sync_all()?;
+        if to.metadata()?.len() != src_len {
+            return Err(std::io::Error::other("copy is incomplete"));
+        }
+        drop(to);
+        if !ends_with_eof(&tmp)? {
+            return Err(std::io::Error::other("copied PDF missing %%EOF trailer"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(JobError::Failed("write", format!("{}: {e}", output.display())));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(JobError::Cancelled);
+    }
+    if let Err(e) = std::fs::rename(&tmp, output) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(JobError::Failed("write", format!("{}: {e}", output.display())));
+    }
+    guard.0 = None;
+    Ok(())
 }
 
 /// Fails with "noSpace" when the output volume has fewer than `needed` bytes free
@@ -1834,7 +2033,7 @@ fn process_image(
         };
         if copydot_fallback {
             log.line(&format!(
-                "p.{} {}: Copydot ratio out of range ({:.1}×{:.1} → {:.1}×{:.1} dpi), resampled with Mitchell",
+                "p.{} {}: area coverage ratio out of range ({:.1}×{:.1} → {:.1}×{:.1} dpi), resampled with Mitchell",
                 img.page, img.object_name, img.res_x, img.res_y, img.page_res_x, img.page_res_y
             ));
         }
@@ -1875,6 +2074,12 @@ fn process_image(
         // the new samples keep the original meaning, so the original polarity still applies
         let (img_color, fill) = color_plan(img, s);
         let applied = apply_image_color(doc, &mut main.dict, img_color, out_bm.photometric, img.color_resources.as_ref());
+        if !applied && matches!(img_color, ImageColor::RecolorIndexed(_)) {
+            log.line(&format!(
+                "p.{} {}: K value not applied to its palette (no entry is pure black, or a Black separation whose alternate does not print tints as tints, e.g. a threshold)",
+                img.page, img.object_name
+            ));
+        }
         let img_color = if applied { img_color } else { ImageColor::None };
         if img_color == ImageColor::None && img.owner_id.is_some() {
             inline_inherited_colorspace(doc, &mut main.dict, img.color_resources.as_ref());
@@ -1919,7 +2124,7 @@ fn process_image(
         };
         if copydot_fallback {
             log.line(&format!(
-                "p.{} {}: Copydot ratio out of range ({:.1}×{:.1} → {:.1}×{:.1} dpi), resampled with Mitchell",
+                "p.{} {}: area coverage ratio out of range ({:.1}×{:.1} → {:.1}×{:.1} dpi), resampled with Mitchell",
                 img.page, img.object_name, img.res_x, img.res_y, img.page_res_x, img.page_res_y
             ));
         }
@@ -1943,7 +2148,7 @@ fn process_image(
         if cancel.load(Ordering::Relaxed) {
             return Err(ProcessImageError::Cancelled);
         }
-        let mask_recolored = s.rewrite_black && s.mask_black_level < 0.99 && img.needs_black_change;
+        let mask_recolored = s.rewrites_black() && img.needs_black_change;
         let level = if mask_recolored { s.mask_black_level.clamp(0.0, 1.0) } else { 1.0 };
         let mask_fill = if img.active_overprint {
             format!("0 0 0 {} k", crate::pdf::content::fmt_num(f64::from(level)))

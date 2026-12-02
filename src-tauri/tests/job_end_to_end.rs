@@ -84,9 +84,9 @@ fn processes_removes_and_reanalyses_clean() {
     sample(&input);
     let before = std::fs::read(&input).unwrap();
     let mut s = settings(true);
-    // risk maps exist only with the 16-bit engine (Copydot Toolkit, the default, has none)
+    // risk maps exist only with the 16-bit engine (JBJ area coverage, the default, has none)
     s.algorithm = "mitchell".into();
-    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 2, "form image once + mask");
     assert_eq!(sum.shared, 1, "second draw of the same form");
     assert_eq!(sum.removed, 1);
@@ -113,10 +113,10 @@ fn refuses_same_file_and_honours_cancel() {
     let input = tmp("same.pdf");
     sample(&input);
     let s = settings(false);
-    let e = run(JobInput { input: input.clone(), output: input.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
+    let e = run(JobInput { input: input.clone(), output: input.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {});
     assert!(matches!(e, Err(JobError::Failed("sameFile", _))));
     let out = tmp("cancelled.pdf");
-    let e = run(JobInput { input, output: out.clone(), settings: &s }, &AtomicBool::new(true), &Log::none(), &|_| {});
+    let e = run(JobInput { input, output: out.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(true), &Log::none(), &|_| {});
     assert!(matches!(e, Err(JobError::Cancelled)));
     assert!(!out.exists(), "no output after cancel");
 }
@@ -173,7 +173,7 @@ fn lightening_and_device_gray() {
     s.mask_black_level = 0.7;
     s.rewrite_black = true;
     s.device_gray = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 0, "all images already at 812.8 dpi");
     assert!(sum.lightened >= 2, "solid and indexed images get holes: {sum:?}");
     assert!(sum.device_gray >= 2, "{sum:?}");
@@ -216,7 +216,7 @@ fn copydot_job_reanalyses_clean() {
     sample(&input);
     let mut s = settings(false);
     s.algorithm = "copydot".into();
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 2);
     let doc = load(&output).unwrap();
     let mut o = ScanOptions::from_settings(&s);
@@ -237,7 +237,7 @@ fn black_level_without_lightening() {
     s.lighten_solid_blacks = false;
     s.mask_black_level = 0.7;
     s.rewrite_black = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.lightened, 0, "no holes without the switch: {sum:?}");
     assert!(sum.recolored >= 1, "{sum:?}");
     let out = lopdf::Document::load(&output).unwrap();
@@ -257,7 +257,7 @@ fn object_stream_source_is_saved_with_object_streams() {
     let mut doc = Document::load(&classic).unwrap();
     doc.save_modern(&mut std::fs::File::create(&input).unwrap()).unwrap();
     let output = tmp("Processed_modern.pdf");
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert!(summary.resampled > 0 && summary.removed == 1, "{summary:?}");
     let bytes = std::fs::read(&output).unwrap();
     assert!(bytes.windows(7).any(|w| w == b"/ObjStm"), "object streams kept");
@@ -283,7 +283,7 @@ fn modern_save_keeps_info_id_and_declares_pdf_1_5() {
     std::fs::write(&input, &bytes).unwrap();
 
     let output = tmp("Processed_modern_info.pdf");
-    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     let out = std::fs::read(&output).unwrap();
     assert!(out.starts_with(b"%PDF-1.5") || out.starts_with(b"%PDF-1.6") || out.starts_with(b"%PDF-1.7"), "{:?}", String::from_utf8_lossy(&out[..8]));
     let again = Document::load(&output).unwrap();
@@ -336,7 +336,7 @@ fn replaced_bitmap_in_inherited_resources_is_dropped() {
     let input = tmp("inherited.pdf");
     inherited(&input, false);
     let output = tmp("Processed_inherited.pdf");
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -353,7 +353,7 @@ fn inherited_resources_still_used_are_kept() {
     let input = tmp("inherited2.pdf");
     inherited(&input, true);
     let output = tmp("Processed_inherited2.pdf");
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert!(summary.resampled >= 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     for page in out.get_pages().into_values() {
@@ -415,7 +415,7 @@ fn type3_glyph_keeps_inherited_image() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert!(summary.resampled >= 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -449,7 +449,7 @@ fn replaced_bitmap_in_shared_explicit_resources_is_dropped() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -486,7 +486,7 @@ fn type3_glyph_on_same_page_keeps_image() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let page = out.get_pages().into_values().next().unwrap();
@@ -522,7 +522,7 @@ fn replaced_bitmap_in_direct_resources_of_other_page_is_dropped() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -560,7 +560,7 @@ fn nested_form_without_resources_keeps_inherited_image() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
     // the inner form draws /Im0 from its own resources (if it was rewritten) or else from
@@ -598,7 +598,7 @@ fn form_with_indirect_subtype_keeps_inherited_image() {
     let res = dictionary! { "XObject" => dictionary! { "Im0" => im, "Fo" => form } };
     two_pages_inheriting(&input, &mut doc, pages, res, "/Fo Do");
 
-    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
     let xobjects = |d: &Dictionary| d.get(b"XObject").ok().and_then(|o| out.dereference(o).ok()).and_then(|(_, o)| o.as_dict().ok()).cloned();
@@ -631,7 +631,7 @@ fn type3_font_with_indirect_subtype_keeps_inherited_image() {
     let res = dictionary! { "XObject" => dictionary! { "Im0" => im }, "Font" => dictionary! { "F1" => font } };
     two_pages_inheriting(&input, &mut doc, pages, res, "BT /F1 36 Tf 100 100 Td (a) Tj ET");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -685,7 +685,7 @@ fn type3_font_selected_by_gs_keeps_inherited_image() {
     };
     two_pages_inheriting(&input, &mut doc, pages, res, "BT /GS1 gs 100 100 Td (a) Tj ET");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -710,7 +710,7 @@ fn type3_glyph_without_images_does_not_keep_replaced_bitmap() {
     let res = dictionary! { "XObject" => dictionary! { "Im0" => im }, "Font" => dictionary! { "F1" => font } };
     two_pages_inheriting(&input, &mut doc, pages, res, "BT /F1 36 Tf 100 100 Td (a) Tj ET");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -735,7 +735,7 @@ fn object_stream_source_without_changes_does_not_grow() {
     let input = tmp("modern_plain.pdf");
     doc.save_modern(&mut std::fs::File::create(&input).unwrap()).unwrap();
     let output = tmp("Processed_modern_plain.pdf");
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((summary.resampled, summary.removed), (0, 0), "{summary:?}");
     let (a, b) = (std::fs::metadata(&input).unwrap().len(), std::fs::metadata(&output).unwrap().len());
     assert!(b <= a, "output {b} bytes > input {a} bytes");
@@ -771,7 +771,7 @@ fn shared_xobject_dictionary_is_trimmed_once() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -813,7 +813,7 @@ fn type3_glyph_with_empty_resources_keeps_inherited_image() {
     let res = dictionary! { "XObject" => dictionary! { "Im0" => im }, "Font" => dictionary! { "F1" => font } };
     two_pages_inheriting(&input, &mut doc, pages, res, "BT /F1 36 Tf 100 100 Td (a) Tj ET");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert_eq!(page2_image_width(&out, b"Im0"), Some(600), "Im0 still available to the glyph, untouched");
@@ -835,7 +835,7 @@ fn form_never_drawn_does_not_keep_replaced_bitmap() {
     let res = dictionary! { "XObject" => dictionary! { "Im0" => im, "Fx" => fx } };
     two_pages_inheriting(&input, &mut doc, pages, res, "0 0 10 10 re f");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -863,7 +863,7 @@ fn type3_font_never_used_does_not_keep_replaced_bitmap() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -891,7 +891,7 @@ fn deep_form_chain_does_not_crash() {
         let res = dictionary! { "XObject" => dictionary! { "Im0" => im, "F0" => next } };
         two_pages_inheriting(&input, &mut doc, pages, res, if drawn { "/F0 Do" } else { "0 0 10 10 re f" });
 
-        run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         let out = Document::load(&output).unwrap();
         if drawn {
             assert_eq!(page2_image_width(&out, b"Im0"), Some(600), "too deep to tell: Im0 kept");
@@ -933,7 +933,7 @@ fn xref_stream_without_object_streams_stays_classic() {
     assert_eq!(Document::load(&input).unwrap().get_pages().len(), 1, "fixture readable");
 
     let output = tmp("Processed_xref_stream_plain.pdf");
-    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     let out = std::fs::read(&output).unwrap();
     assert!(!out.windows(7).any(|w| w == b"/ObjStm"), "no object streams introduced");
     assert_eq!(Document::load(&output).unwrap().get_pages().len(), 1);
@@ -960,7 +960,7 @@ fn soft_mask_group_keeps_inherited_image() {
     };
     two_pages_inheriting(&input, &mut doc, pages, res, "q /GS1 gs 0 0 300 300 re f Q");
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -1004,7 +1004,7 @@ fn glyph_shared_by_two_type3_fonts_keeps_inherited_image() {
     let p2 = "BT /FA 36 Tf 100 100 Td (a) Tj /FB 36 Tf 50 0 Td (a) Tj ET";
     two_pages_inheriting(&input, &mut doc, pages, res, p2);
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -1045,7 +1045,7 @@ fn form_resources_naming_replaced_bitmap_are_trimmed() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -1087,7 +1087,7 @@ fn renumbered_classic_file_keeps_outline_info_and_destinations() {
     doc.save(&input).unwrap();
 
     let output = tmp("Processed_outline.pdf");
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.removed, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -1170,7 +1170,7 @@ fn annotation_appearance_on_same_page_keeps_image() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let page = *out.get_pages().values().next().unwrap();
@@ -1203,7 +1203,7 @@ fn annotation_appearance_keeps_inherited_image() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     let pages: Vec<_> = out.get_pages().into_values().collect();
@@ -1247,7 +1247,7 @@ fn forms_sharing_resources_get_one_trimmed_copy() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
 
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(summary.resampled, 1, "{summary:?}");
     let out = Document::load(&output).unwrap();
     assert!(!has_image_600(&out), "old bitmap still in the file");
@@ -1319,7 +1319,7 @@ fn named_indexed_colorspace_keeps_polarity_holes_and_recolor() {
     s.rewrite_black = true;
     s.mask_black_level = 0.7;
     s.device_gray = true;
-    let sum_a = run(JobInput { input: input_a, output: output_a.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum_a = run(JobInput { input: input_a, output: output_a.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum_a.resampled, sum_a.lightened, sum_a.device_gray), (1, 1, 1), "{sum_a:?}");
     let out_a = Document::load(&output_a).unwrap();
     let page_a = *out_a.get_pages().values().next().unwrap();
@@ -1345,7 +1345,7 @@ fn named_indexed_colorspace_keeps_polarity_holes_and_recolor() {
     let mut s_b = settings(false);
     s_b.rewrite_black = true;
     s_b.mask_black_level = 0.7;
-    let sum_b = run(JobInput { input: input_b, output: output_b.clone(), settings: &s_b }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum_b = run(JobInput { input: input_b, output: output_b.clone(), settings: &s_b, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum_b.resampled, sum_b.recolored), (0, 1), "{sum_b:?}");
     let out_b = Document::load(&output_b).unwrap();
     let page_b = *out_b.get_pages().values().next().unwrap();
@@ -1363,7 +1363,7 @@ fn named_indexed_colorspace_keeps_polarity_holes_and_recolor() {
     let output_c = tmp("Processed_named_idx_c.pdf");
     let mut s_c = settings(false);
     s_c.device_gray = true;
-    let sum_c = run(JobInput { input: input_c, output: output_c.clone(), settings: &s_c }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum_c = run(JobInput { input: input_c, output: output_c.clone(), settings: &s_c, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum_c.resampled, sum_c.device_gray), (0, 1), "{sum_c:?}");
     let out_c = Document::load(&output_c).unwrap();
     let page_c = *out_c.get_pages().values().next().unwrap();
@@ -1422,7 +1422,7 @@ fn named_calgray_colorspace_works_with_grayscale_split() {
 
     let mut s = settings(false);
     s.grayscale = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     let out = Document::load(&output).unwrap();
     let page_out = *out.get_pages().values().next().unwrap();
@@ -1490,7 +1490,7 @@ fn shared_xobject_in_place_color_change_does_not_alter_other_uses() {
 
         let mut s = settings(false);
         s.device_gray = true;
-        let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.resampled, sum.device_gray), (0, 1), "{sum:?}");
 
         let out = Document::load(&output).unwrap();
@@ -1548,7 +1548,7 @@ fn shared_xobject_in_place_color_change_does_not_alter_other_uses() {
 
         let mut s = settings(false);
         s.device_gray = true;
-        let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.resampled, sum.device_gray), (0, 1), "{sum:?}");
 
         let out = Document::load(&output).unwrap();
@@ -1681,7 +1681,7 @@ fn mixed_pdf_with_grayscale_on_skips_color_and_leaves_unsupported_intact() {
     s.grayscale = true;
     s.enable_remove_strips = true;
     s.enable_resize = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.removed, sum.left_unsupported), (1, 0, 3), "{sum:?}");
     assert_eq!(sum.untouched_pages, vec![2], "{sum:?}");
 
@@ -1812,7 +1812,7 @@ fn rotated_images_on_asymmetric_printer_keep_bounds_and_orientation() {
         let mut s = settings(false);
         s.printers = vec![Printer { name: "Xerox Nuvera".into(), x: 1200.0, y: 600.0 }];
         s.algorithm = algo.into();
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!(sum.resampled, 4, "{algo}: {sum:?}");
 
         let out = Document::load(&output).unwrap();
@@ -1914,7 +1914,7 @@ fn rotated_grayscale_split_keeps_residue_in_original_ctm() {
     let mut s = settings(false);
     s.printers = vec![Printer { name: "Xerox Nuvera".into(), x: 1200.0, y: 600.0 }];
     s.grayscale = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -1981,7 +1981,7 @@ fn shared_form_bleed_and_inside_trim_preserves_inside_draw() {
         doc.save(&input).unwrap();
 
         let s = settings(false);
-        let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!(sum.removed, 1, "case={inside_already_ok}: {sum:?}");
         assert_eq!(sum.resampled, usize::from(!inside_already_ok), "case={inside_already_ok}: {sum:?}");
 
@@ -2038,7 +2038,7 @@ fn shared_form_with_incompatible_scales_and_rotations_clones_per_variant() {
 
     let mut s = settings(false);
     s.printers = vec![Printer { name: "Xerox Nuvera".into(), x: 1200.0, y: 600.0 }];
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.shared), (3, 1), "{sum:?}");
 
     let again = load(&output).unwrap();
@@ -2093,7 +2093,7 @@ fn nested_shared_form_chain_clones_diverging_ancestors_and_protects_annotations(
     doc.save(&input).unwrap();
 
     let s = settings(false);
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 2, "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -2152,7 +2152,7 @@ fn debug_folder_sanitizes_xobject_names_and_cleans_stale_tiffs() {
 
     let mut s = settings(true);
     s.algorithm = "mitchell".into();
-    let sum = run(JobInput { input, output, settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output, settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     assert!(!dbg_dir.join("Page_99_old.tiff").exists(), "stale tiff must be cleaned");
     assert_eq!(std::fs::read(dbg_dir.join("notes.txt")).unwrap(), b"keep me");
@@ -2174,7 +2174,7 @@ fn cancel_stops_mid_scan_and_mid_resample() {
         let _ = std::fs::remove_file(&output);
         let cancel = AtomicBool::new(false);
         let err = run(
-            JobInput { input: input.clone(), output: output.clone(), settings: &s },
+            JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false },
             &cancel,
             &Log::none(),
             &|p| {
@@ -2238,7 +2238,7 @@ fn colored_stencil_mask_is_not_counted_as_recolored_or_device_gray() {
         s.rewrite_black = rewrite_black;
         s.mask_black_level = if rewrite_black { 0.7 } else { 1.0 };
         s.device_gray = device_gray;
-        let sum = run(JobInput { input: input.clone(), output, settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output, settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!(
             (sum.resampled, sum.recolored, sum.device_gray),
             (exp_resampled, exp_recolored, exp_gray),
@@ -2291,7 +2291,7 @@ fn inline_image_and_page_text_survive_the_rewrite() {
     doc.save(&input).unwrap();
 
     let s = settings(false);
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     assert_eq!(sum.inline_images, 1, "{sum:?}");
     let out = Document::load(&output).unwrap();
@@ -2335,7 +2335,7 @@ fn stencil_in_form_keeps_callers_spot_colour() {
     let mut s = settings(false);
     s.rewrite_black = true;
     s.mask_black_level = 0.7;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.shared, sum.recolored), (2, 0, 1), "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -2416,7 +2416,7 @@ fn unreadable_page_left_untouched_corrupt_image_stops_job() {
         let _ = std::fs::remove_file(&output);
         let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {}).unwrap();
         assert_eq!(sc.unreadable_pages, vec![2]);
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "page 1 processed, page 2 left: {sum:?}");
         assert_page2_untouched(&input, &output);
     }
@@ -2432,7 +2432,7 @@ fn unreadable_page_left_untouched_corrupt_image_stops_job() {
         let _ = std::fs::remove_file(&output);
         let sc = scan(&load(&input).unwrap(), &ScanOptions::from_settings(&s), |_, _| {}).unwrap();
         assert_eq!(sc.unreadable_pages, vec![2]);
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "page 1 processed, page 2 left: {sum:?}");
         assert_page2_untouched(&input, &output);
     }
@@ -2466,7 +2466,7 @@ fn unreadable_page_left_untouched_corrupt_image_stops_job() {
         doc.trailer.set("Root", cat);
         doc.save(&input).unwrap();
 
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.unreadable_pages.clone(), sum.resampled), (vec![2], 1), "{sum:?}");
         assert_page2_untouched(&input, &output);
     }
@@ -2482,7 +2482,7 @@ fn unreadable_page_left_untouched_corrupt_image_stops_job() {
         let output = tmp("Processed_failfast_inline_filter.pdf");
         let _ = std::fs::remove_file(&output);
         let s2 = Settings { conformance_check: true, ..s.clone() };
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s2 }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s2, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
         assert_eq!((sum.unreadable_pages.clone(), sum.resampled, sum.verified_pages), (vec![2], 1, 1), "{sum:?}");
         assert_page2_untouched(&input, &output);
     }
@@ -2516,7 +2516,7 @@ fn unreadable_page_left_untouched_corrupt_image_stops_job() {
         doc.trailer.set("Root", cat);
         doc.save(&input).unwrap();
 
-        let res = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
+        let res = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {});
         assert!(matches!(res, Err(JobError::Failed("image", ref d)) if d.contains("page 2")), "{tag}: {res:?}");
         assert!(!output.exists());
     }
@@ -2585,7 +2585,7 @@ fn unsupported_1bit_leaves_entire_page_byte_identical_even_with_shared_forms_and
     let mut s = settings(false);
     s.device_gray = true;
     s.enable_resize = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.untouched_pages, vec![2], "{sum:?}");
     assert_eq!(sum.resampled, 1, "{sum:?}");
 
@@ -2695,7 +2695,7 @@ fn overprint_skips_device_gray_and_keeps_color_space_with_warning() {
     s.device_gray = true;
     s.rewrite_black = true;
     s.mask_black_level = 0.85;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.overprint_skipped_dg, 2, "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -2814,7 +2814,7 @@ fn indexed_black_separation_recolors_tint_and_ignores_spot() {
     s.rewrite_black = true;
     s.mask_black_level = 0.7;
     s.device_gray = false;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.recolored, 1, "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -2864,7 +2864,7 @@ fn page_rotate_90_swaps_asymmetric_printer_dpi() {
     let mut s = settings(false);
     s.printers = vec![Printer { name: "Asym 1200x600".into(), x: 1200.0, y: 600.0 }];
     s.selected_printer = 0;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
 
     let out = Document::load(&output).unwrap();
@@ -2922,7 +2922,7 @@ fn flate_dp_predictor_stream_resamples_clean() {
     let mut s = settings(false);
     s.printers = vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }];
     s.conformance_check = true;
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.verified_pages), (1, 1), "{sum:?}");
     let out = load(&output).unwrap();
     assert_eq!(scan(&out, &ScanOptions::from_settings(&s), |_, _| {}).unwrap().already_ok, 1);
@@ -3000,7 +3000,7 @@ fn grayscale_skips_continuous_photo_and_applies_blacks_with_overprint() {
     s.device_gray = true;
     s.conformance_check = true;
 
-    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 2, "only the 2 line-art images, photo skipped: {sum:?}");
     assert_eq!(sum.lightened, 2, "{sum:?}");
     assert_eq!(sum.recolored, 2, "{sum:?}");
@@ -3048,12 +3048,12 @@ fn copydot_out_of_range_ratio_falls_back_to_mitchell_and_logs() {
     s.printers = vec![Printer { name: "300".into(), x: 300.0, y: 300.0 }];
     s.algorithm = "copydot".into();
     let log = Log::open(Some(&log_dir), false);
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &log, &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &log, &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     assert_eq!(sum.copydot_fallbacks, 1, "{sum:?}");
 
     let log_text = std::fs::read_to_string(log_dir.join("jbj.log")).unwrap();
-    assert!(log_text.contains("Copydot ratio out of range"), "{log_text}");
+    assert!(log_text.contains("area coverage ratio out of range"), "{log_text}");
     assert!(log_text.contains("Mitchell"), "{log_text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3093,7 +3093,7 @@ fn digital_signature_detected_only_when_signed() {
 
     let s_scan = scan(&load(&input).unwrap(), &o, |_, _| {}).unwrap();
     assert!(s_scan.has_signature);
-    let sum = run(JobInput { input, output, settings: &settings(false) }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output, settings: &settings(false), copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert!(sum.has_signature, "{sum:?}");
 }
 
@@ -3130,7 +3130,7 @@ fn summary_captures_black_level_percent_and_special_bitmaps() {
     s.printers = vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }];
     s.rewrite_black = true;
     s.mask_black_level = 0.83;
-    let sum = run(JobInput { input, output, settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output, settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     assert_eq!(sum.recolored, 1, "{sum:?}");
     assert_eq!(sum.black_level_percent, 83, "{sum:?}");
@@ -3188,7 +3188,7 @@ fn tiling_pattern_shared_with_untouched_page_clones_cleanly() {
 
     let mut s = settings(false);
     s.printers = vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }];
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.resampled, 1, "{sum:?}");
     assert_eq!(sum.untouched_pages, vec![2], "{sum:?}");
 
@@ -3278,7 +3278,7 @@ fn icc_gray_split(name: &str, profile: Vec<u8>) -> (jbj_lib::job::Summary, Strin
     s.grayscale = true;
     s.device_gray = true;
     s.conformance_check = true;
-    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: false, rewrite_black: false, device_gray: true };
     let scanned = jbj_lib::pdf::scan::scan(&jbj_lib::pdf::scan::load(&input).unwrap(), &opts, |_, _| {}).unwrap();
 
@@ -3359,7 +3359,7 @@ fn unreadable_page_protects_shared_form_drawn_after_the_error() {
     doc.save(&input).unwrap();
 
     let s = Settings { conformance_check: true, ..settings(false) };
-    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.unreadable_pages.clone(), sum.resampled, sum.verified_pages), (vec![2], 1, 1), "{sum:?}");
 
     // what page 2 draws: its content, the form, the form's image
@@ -3404,7 +3404,7 @@ fn image_too_large_for_memory_is_refused_cleanly() {
     doc.trailer.set("Root", cat);
     doc.save(&input).unwrap();
     let s = Settings { printers: vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }], selected_printer: 0, ..Settings::default() };
-    match run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}) {
+    match run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}) {
         Err(JobError::Failed(code, detail)) => {
             assert_eq!(code, "tooLarge", "{detail}");
             assert!(detail.starts_with("page 1 image"), "{detail}");
@@ -3431,7 +3431,7 @@ fn encrypted_pdf_is_refused_even_without_a_user_password() {
     doc.save(&input).unwrap();
     assert!(matches!(load(&input), Err(jbj_lib::pdf::scan::ScanError::Encrypted)));
     let s = settings(false);
-    let e = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {});
+    let e = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {});
     assert!(matches!(e, Err(JobError::Failed("encrypted", _))), "{e:?}");
     assert!(!output.exists());
 }
@@ -3477,7 +3477,7 @@ fn colour_variant_of_a_shared_image_is_written_once() {
     doc.save(&input).unwrap();
 
     let s = Settings { printers: vec![Printer { name: "1200".into(), x: 1200.0, y: 1200.0 }], selected_printer: 0, rewrite_black: true, mask_black_level: 0.85, ..Settings::default() };
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!(sum.untouched_pages, vec![6], "{sum:?}");
     assert_eq!(sum.recolored, 5, "{sum:?}");
     let out = Document::load(&output).unwrap();

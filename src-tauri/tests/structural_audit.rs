@@ -220,7 +220,7 @@ fn one_bit_cmyk_image_is_left_untouched() {
         device_gray: true,
         ..Settings::default()
     };
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.device_gray, sum.untouched_pages.clone()), (0, 0, vec![1]), "{sum:?}");
     let out = Document::load(&output).unwrap();
     let st = out.objects.values().filter_map(|o| o.as_stream().ok()).find(|s| s.dict.get(b"Subtype").ok().and_then(|x| x.as_name().ok()) == Some(b"Image")).unwrap();

@@ -17,6 +17,7 @@
     <button class="pane-btn" role="tab" data-pane="resample"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="11" height="11" rx="1.5"/><rect x="10" y="10" width="11" height="11" rx="1.5"/></svg><span data-i18n="pane.resample">Ricampionamento</span></button>
     <button class="pane-btn" role="tab" data-pane="blacks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg><span data-i18n="pane.blacks">Neri pieni</span></button>
     <button class="pane-btn" role="tab" data-pane="advanced"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span data-i18n="pane.advanced">Avanzate</span></button>
+    <button class="pane-btn" role="tab" data-pane="licence"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M18 5l2 2"/></svg><span data-i18n="pane.licence">Licenza</span></button>
   </div>
   <p class="s-locked" id="lockedNote" role="status" hidden data-i18n="set.locked">Elaborazione in corso: le impostazioni si potranno cambiare al termine.</p>
 </div>
@@ -31,6 +32,8 @@
     <div><select class="pop" id="outFolder" style="max-width:280px" data-key="outputFolder"><option value="same" data-i18n="set.outFolder.same"></option><option value="ask" data-i18n="set.outFolder.ask"></option></select></div>
     <label for="prefix" data-i18n="set.prefix">Nome del file:</label>
     <div><input class="num text" id="prefix" data-key="outputPrefix" spellcheck="false"> <span class="unit" data-i18n="set.prefix.after"></span></div>
+    <label data-i18n="set.about">Informazioni:</label>
+    <div class="about"><span id="appVersion">JBJ</span><br><span class="copyright" data-i18n="app.copyright"></span><br><button class="link" id="btnEula" data-i18n="set.eula"></button></div>
   </div>
 </section>
 
@@ -87,6 +90,25 @@
     <label data-i18n="adv.log">Diario:</label><div><button class="btn" id="showLog" data-i18n="adv.log.show"></button></div>
     <label data-i18n="adv.reset">Valori predefiniti:</label><div><button class="btn" id="resetBtn" data-i18n="adv.reset.btn"></button></div>
     <p class="note" data-i18n="adv.reset.note"></p>
+  </div>
+</section>
+
+<section class="pane" data-pane="licence" role="tabpanel">
+  <div class="form">
+    <label data-i18n="lic.state">Stato:</label><div id="licState" class="lic-state" role="status"></div>
+    <label data-lic-row data-i18n="lic.licensee">Intestatario:</label><div data-lic-row id="licLicensee"></div>
+    <label data-lic-row data-i18n="lic.vat">Partita IVA:</label><div data-lic-row id="licVat"></div>
+    <label data-lic-also data-i18n="lic.also">Altre società:</label><div data-lic-also id="licAlso"></div>
+    <label data-lic-row data-i18n="lic.validity">Validità:</label><div data-lic-row id="licValidity"></div>
+    <label data-lic-row data-i18n="lic.id">Codice licenza:</label><div data-lic-row id="licId"></div>
+    <span></span><div class="lic-actions"><button class="btn" id="licInstall" data-i18n="lic.install">Installa licenza…</button> <button class="btn" id="licPasteBtn" data-i18n="lic.paste">Incolla licenza…</button></div>
+    <div class="lic-paste" id="licPasteBox" hidden>
+      <label for="licPasteText" class="vh" data-i18n="lic.paste.label">Testo della licenza</label>
+      <textarea id="licPasteText" rows="4" spellcheck="false"></textarea>
+      <div class="lic-actions"><button class="btn" id="licPasteCancel" data-i18n="lic.paste.cancel">Annulla</button> <button class="btn primary" id="licPasteOk" data-i18n="lic.paste.ok">Installa</button></div>
+    </div>
+    <p class="note lic-msg" id="licMessage" role="alert" hidden></p>
+    <p class="note" data-i18n="lic.note"></p>
   </div>
 </section>
 

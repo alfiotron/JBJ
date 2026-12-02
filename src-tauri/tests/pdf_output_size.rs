@@ -86,6 +86,7 @@ fn process(input: &Path, output: &Path) -> Result<Summary, JobError> {
             input: input.into(),
             output: output.into(),
             settings: &settings,
+            copy_if_unchanged: false,
         },
         &AtomicBool::new(false),
         &Log::none(),

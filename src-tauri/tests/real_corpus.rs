@@ -144,7 +144,7 @@ fn run_case(dir: &Path, n: usize, sample: &Sample, case: &str, s: &Settings, fau
     let out = dir.join(format!("out_{n}.pdf"));
     let log_dir = dir.join(format!("log_{n}"));
     let log = Log::open(Some(&log_dir), false);
-    let job = JobInput { input: sample.pdf.clone(), output: out.clone(), settings: s };
+    let job = JobInput { input: sample.pdf.clone(), output: out.clone(), settings: s, copy_if_unchanged: false };
     let t = std::time::Instant::now();
     let r = match fault {
         Some(f) => run_with_fault(job, FaultAt { page: 1, fault: f }, &AtomicBool::new(false), &log, &|_| {}),

@@ -1,0 +1,50 @@
+/* Startup window: a rounded card on a transparent, undecorated window (system light / dark). */
+:root {
+  color-scheme: light dark;
+  --card: #ffffff;
+  --ink: rgba(0, 0, 0, .86);
+  --ink2: #6e6e73;
+  --mark: #ff383c;   /* logo red, same in light and dark */
+  --edge: rgba(0, 0, 0, .12);
+  --accent: #d70015;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --card: #1e1e1e;
+    --ink: rgba(255, 255, 255, .88);
+    --ink2: #98989d;
+    --mark: #ff383c;
+    --edge: rgba(255, 255, 255, .14);
+    --accent: #ff6961;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+body {
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  color: var(--ink);
+  -webkit-user-select: none; user-select: none; cursor: default;
+}
+
+.card {
+  display: flex; gap: 24px; height: 100%; padding: 16px 16px 16px 36px;
+  background: var(--card); border: 1px solid var(--edge); border-radius: 14px;
+}
+.text { flex: 1; display: flex; flex-direction: column; min-width: 0; padding-top: 28px; }
+.wordmark { width: 220px; height: auto; }
+.tagline { margin: 6px 0 0; color: var(--ink2); font-size: 13px; max-width: 26ch; }
+.version { margin: 14px 0 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.status { margin: auto 0 18px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.copyright { margin: 0 0 4px; color: var(--ink2); font-size: 11px; }
+.alpaca { height: 100%; width: auto; border-radius: 9px; object-fit: cover; pointer-events: none; }
+
+.spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--ink) 15%, transparent); border-top-color: var(--accent);
+  animation: spin .9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; border-color: var(--accent); }
+}

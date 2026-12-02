@@ -1,9 +1,14 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import { applyI18n, fmtDpi, fmtEdit, lang, parseNum, setLang, t } from "./i18n";
 import {
+  getLicenceStatus,
+  licenceDate,
+  onLicenceChanged,
+  type LicenceStatus,
   bindFields,
   effectiveLanguage,
   fillField,
@@ -22,7 +27,7 @@ import {
   type Settings,
 } from "./settings-api";
 
-const PANES = ["general", "printers", "resample", "blacks", "advanced"] as const;
+const PANES = ["general", "printers", "resample", "blacks", "advanced", "licence"] as const;
 type Pane = (typeof PANES)[number];
 const LAST_PANE_KEY = "jbj.settingsPane";
 
@@ -230,6 +235,7 @@ async function apply(next: Settings) {
   fillFields(document, settings);
   renderPrinters();
   showPane(pane);
+  renderLicence();
 }
 
 async function confirmReset() {
@@ -264,6 +270,7 @@ const GUIDE_SECTION: Record<Pane, string> = {
   resample: "32-ricampionamento",
   blacks: "33-neri-pieni-e-spazio-colore",
   advanced: "36-impostazioni-avanzate",
+  licence: "37-licenza",
 };
 $("helpBtn").addEventListener("click", () => void openGuide(GUIDE_SECTION[pane]).catch(() => showError(t("err.guide"))));
 $("resetBtn").addEventListener("click", () => void confirmReset().catch(() => showError(t("err.dialog"))));
@@ -287,7 +294,8 @@ onSettingsChanged((s) => void apply(s));
 function setLocked(on: boolean) {
   document.body.classList.toggle("locked", on);
   $("lockedNote").hidden = !on;
-  document.querySelectorAll<HTMLElement>("section.pane").forEach((p) => (p.inert = on));
+  // the licence can always be installed, also while a job runs
+  document.querySelectorAll<HTMLElement>("section.pane:not([data-pane=licence])").forEach((p) => (p.inert = on));
   $<HTMLButtonElement>("resetBtn").disabled = on;
 }
 onJobRunning(setLocked);
@@ -300,4 +308,99 @@ if (!document.documentElement.classList.contains("mac")) {
   $("showLog").dataset.i18n = "adv.log.showFolder";
 }
 applyI18n();
+if (inTauri) void getVersion().then((v) => { $("appVersion").textContent = `JBJ ${v}`; }).catch(() => {});
+$("btnEula").addEventListener("click", () => { if (inTauri) void invoke("open_eula").catch(() => {}); });
 void loadSettings().then(apply);
+
+// ── Licence pane ────────────────────────────────────────────────────────
+let licence: LicenceStatus | null = null;
+
+/** Days as words: "1 giorno" / "12 giorni". */
+const days = (n: number) => t(n === 1 ? "lic.day" : "lic.days", { n: String(n) });
+
+function licenceStateText(s: LicenceStatus): string {
+  const l = s.licence;
+  const until = l ? licenceDate(l.validUntil, lang()) : "";
+  switch (s.state) {
+    case "valid": return t("lic.state.valid", { date: until });
+    case "expiring": return (s.days ?? 0) <= 1 ? t("lic.state.today", { date: until }) : t("lic.state.expiring", { date: until, days: days(s.days ?? 0) });
+    case "expired": return t("lic.state.expired", { date: until });
+    case "notYet": return t("lic.state.notYet", { date: l ? licenceDate(l.validFrom, lang()) : "", days: days(s.days ?? 0) });
+    default: return t("lic.state.missing");
+  }
+}
+
+function renderLicence() {
+  const s = licence;
+  $<HTMLTextAreaElement>("licPasteText").placeholder = t("lic.paste.placeholder");
+  if (!s) return;
+  const l = s.licence;
+  const state = $("licState");
+  state.textContent = licenceStateText(s) + (s.clockBehind ? ` ${t("lic.clock")}` : "");
+  state.classList.toggle("bad", !(s.state === "valid" || s.state === "expiring"));
+  document.querySelectorAll<HTMLElement>("[data-lic-row]").forEach((el) => (el.hidden = !l));
+  document.querySelectorAll<HTMLElement>("[data-lic-also]").forEach((el) => (el.hidden = !l || !l.alsoCovers.length));
+  if (l) {
+    $("licLicensee").textContent = l.licensee.name;
+    $("licVat").textContent = l.licensee.vat;
+    $("licAlso").textContent = l.alsoCovers.map((c) => `${c.name} (${c.vat})`).join(", ");
+    $("licValidity").textContent = t("lic.validity.value", { from: licenceDate(l.validFrom, lang()), until: licenceDate(l.validUntil, lang()) });
+    $("licId").textContent = `${l.id} · ${t(l.kind === "trial" ? "lic.kind.trial" : "lic.kind.full")}`;
+  }
+  if (s.refused.length && $("licMessage").hidden) {
+    showLicenceMessage(t("lic.refused", { files: s.refused.map(([f, why]) => `${f} (${t(`lic.err.${why}`)})`).join(", ") }), true);
+  }
+}
+
+function showLicenceMessage(text: string, error: boolean) {
+  const el = $("licMessage");
+  el.textContent = text;
+  el.classList.toggle("error", error);
+  el.hidden = false;
+}
+
+function licenceError(e: unknown): string {
+  const code = String(e).split(":")[0];
+  return t(["malformed", "signature", "newer", "inconsistent"].includes(code) ? `lic.err.${code}` : "lic.err.write");
+}
+
+async function installLicence(run: () => Promise<LicenceStatus>) {
+  try {
+    licence = await run();
+    $("licMessage").hidden = true;
+    showLicenceMessage(t("lic.installed", { name: licence.licence?.licensee.name ?? "" }), false);
+    $("licPasteBox").hidden = true;
+    $<HTMLTextAreaElement>("licPasteText").value = "";
+  } catch (e) {
+    showLicenceMessage(licenceError(e), true);
+  }
+  renderLicence();
+}
+
+$("licInstall").addEventListener("click", async () => {
+  if (!inTauri) return;
+  const path = await open({ multiple: false, directory: false, filters: [{ name: t("lic.file"), extensions: ["jbjlic"] }] }).catch(() => null);
+  if (typeof path === "string") void installLicence(() => invoke<LicenceStatus>("install_licence_file", { path }));
+});
+$("licPasteBtn").addEventListener("click", () => {
+  $("licPasteBox").hidden = false;
+  $<HTMLTextAreaElement>("licPasteText").focus();
+});
+$("licPasteCancel").addEventListener("click", () => {
+  $("licPasteBox").hidden = true;
+  $<HTMLTextAreaElement>("licPasteText").value = "";
+});
+$("licPasteOk").addEventListener("click", () => {
+  const text = $<HTMLTextAreaElement>("licPasteText").value.trim();
+  if (!text) return;
+  if (inTauri) void installLicence(() => invoke<LicenceStatus>("install_licence_text", { text }));
+});
+
+onLicenceChanged((s) => {
+  licence = s;
+  renderLicence();
+});
+void getLicenceStatus().then((s) => {
+  licence = s;
+  renderLicence();
+});

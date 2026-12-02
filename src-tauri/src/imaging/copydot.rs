@@ -41,7 +41,7 @@ struct Filter {
     half: i64,
 }
 
-const RANGE_ERR: &str = "resampling ratio outside the numeric range of the Copydot filter";
+const RANGE_ERR: &str = "resampling ratio outside the numeric range of the area coverage filter";
 
 fn parameters(sx: f64, sy: f64) -> Result<Filter, &'static str> {
     if !(sx * sy).is_finite() || sx * sy <= 0.0 {
@@ -113,7 +113,7 @@ impl Horizontal {
                 }
             }
             if !(0..period).contains(&q) {
-                return Err("Copydot filter phase not representable for this ratio");
+                return Err("area coverage filter phase not representable for this ratio");
             }
             let phase_id = *ids.entry(q).or_insert_with(|| {
                 let mut t = sx - q as f64 / dn;

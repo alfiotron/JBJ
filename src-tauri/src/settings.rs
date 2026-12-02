@@ -113,6 +113,164 @@ pub struct Settings {
     /// and the processed pages with an independent rasterizer and refuse the output if
     /// texts / vector art changed or a resampled image moved.
     pub conformance_check: bool,
+
+    // ── Hot folders (new) ──
+    /// Watched folders, each with its own options; processed one PDF at a time, first in first out.
+    pub hot_folders: Vec<HotFolder>,
+}
+
+/// Subfolders JBJ keeps inside the root of a hot folder.
+pub const HOT_SUBFOLDERS: [&str; 5] = ["IN", "OUT", "DONE", "WARNING", "ERROR"];
+
+/// A watched folder: PDFs dropped in `<path>/IN` are processed with these options and sorted
+/// into `OUT` + `DONE`, `WARNING` (+ `.log`) + `DONE`, or `ERROR` (+ `.log`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HotFolder {
+    /// Stable id (never shown): survives renames and reordering.
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Root folder holding IN, OUT, DONE, WARNING, ERROR.
+    pub path: String,
+    /// Optional prefix of the file written to OUT / WARNING ("" = the original name).
+    pub output_prefix: String,
+    /// Printer by name, with its resolution as a fallback (removing or reordering other
+    /// printers never moves it; renaming or removing this one keeps the last dpi).
+    pub printer_name: String,
+    pub printer_x: f64,
+    pub printer_y: f64,
+    pub enable_resize: bool,
+    pub enable_remove_strips: bool,
+    pub grayscale: bool,
+    pub adaptive_downscale: bool,
+    pub black_lift: f32,
+    pub algorithm: String,
+    pub dither_mode: String,
+    pub anti_alias: f32,
+    pub anti_alias_max: f32,
+    pub lighten_solid_blacks: bool,
+    pub black_coverage: f64,
+    pub black_relief_edge_keep_pixels: u32,
+    pub black_relief_min_solid_area_pixels: u32,
+    pub solid_black_threshold: u32,
+    pub mask_black_level: f32,
+    pub rewrite_black: bool,
+    pub device_gray: bool,
+    pub conformance_check: bool,
+    pub debug: bool,
+}
+
+impl Default for HotFolder {
+    fn default() -> Self {
+        HotFolder::from_settings(&Settings::default())
+    }
+}
+
+impl HotFolder {
+    /// A new hot folder with the options of `s` (its selected printer included), not yet
+    /// pointing anywhere and switched off.
+    pub fn from_settings(s: &Settings) -> Self {
+        let p = s.printers.get(s.selected_printer).cloned().unwrap_or_else(|| default_printers().remove(0));
+        HotFolder {
+            id: String::new(),
+            name: String::new(),
+            enabled: false,
+            path: String::new(),
+            output_prefix: String::new(),
+            printer_name: p.name,
+            printer_x: p.x,
+            printer_y: p.y,
+            enable_resize: s.enable_resize,
+            enable_remove_strips: s.enable_remove_strips,
+            grayscale: s.grayscale,
+            adaptive_downscale: s.adaptive_downscale,
+            black_lift: s.black_lift,
+            algorithm: s.algorithm.clone(),
+            dither_mode: s.dither_mode.clone(),
+            anti_alias: s.anti_alias,
+            anti_alias_max: s.anti_alias_max,
+            lighten_solid_blacks: s.lighten_solid_blacks,
+            black_coverage: s.black_coverage,
+            black_relief_edge_keep_pixels: s.black_relief_edge_keep_pixels,
+            black_relief_min_solid_area_pixels: s.black_relief_min_solid_area_pixels,
+            solid_black_threshold: s.solid_black_threshold,
+            mask_black_level: s.mask_black_level,
+            rewrite_black: s.rewrite_black,
+            device_gray: s.device_gray,
+            conformance_check: s.conformance_check,
+            debug: s.debug,
+        }
+    }
+
+    /// The settings a job of this folder runs with: its options, its printer as the only one.
+    pub fn to_job_settings(&self, language: &str) -> Settings {
+        Settings {
+            language: language.to_string(),
+            printers: vec![Printer { name: self.printer_name.clone(), x: self.printer_x, y: self.printer_y }],
+            selected_printer: 0,
+            output_prefix: self.output_prefix.clone(),
+            enable_resize: self.enable_resize,
+            enable_remove_strips: self.enable_remove_strips,
+            grayscale: self.grayscale,
+            adaptive_downscale: self.adaptive_downscale,
+            black_lift: self.black_lift,
+            algorithm: self.algorithm.clone(),
+            dither_mode: self.dither_mode.clone(),
+            anti_alias: self.anti_alias,
+            anti_alias_max: self.anti_alias_max,
+            lighten_solid_blacks: self.lighten_solid_blacks,
+            black_coverage: self.black_coverage,
+            black_relief_edge_keep_pixels: self.black_relief_edge_keep_pixels,
+            black_relief_min_solid_area_pixels: self.black_relief_min_solid_area_pixels,
+            solid_black_threshold: self.solid_black_threshold,
+            mask_black_level: self.mask_black_level,
+            rewrite_black: self.rewrite_black,
+            device_gray: self.device_gray,
+            conformance_check: self.conformance_check,
+            debug: self.debug,
+            hot_folders: Vec::new(),
+            ..Settings::default()
+        }
+    }
+
+    /// Brings the options into the same safe ranges as [`Settings::sanitize`] (the prefix may be
+    /// empty), and takes the dpi of `printer_name` from `printers` when it is there.
+    pub fn sanitize(&mut self, printers: &[Printer]) {
+        let mut probe = self.to_job_settings("");
+        probe.output_prefix = DEFAULT_PREFIX.into(); // Settings refuses an empty prefix
+        probe.sanitize();
+        let prefix: String = self.output_prefix.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+        let (name, path, id, enabled) = (self.name.trim().to_string(), self.path.trim().to_string(), self.id.clone(), self.enabled);
+        *self = HotFolder::from_settings(&probe);
+        self.output_prefix = prefix.trim().to_string();
+        self.name = name;
+        self.path = path;
+        self.id = id;
+        self.enabled = enabled;
+        if let Some(p) = printers.iter().find(|p| p.name == self.printer_name) {
+            self.printer_x = p.x;
+            self.printer_y = p.y;
+        }
+    }
+}
+
+/// A new id for a hot folder (time-based, unique within this run).
+pub fn new_hot_folder_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("hf-{nanos:x}-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// True when `a` and `b` are the same folder or one is inside the other (compared after
+/// making them absolute and resolving what exists of them).
+pub fn hot_paths_overlap(a: &str, b: &str) -> bool {
+    let norm = |p: &str| -> PathBuf {
+        let p = Path::new(p);
+        p.canonicalize().unwrap_or_else(|_| p.components().collect())
+    };
+    let (a, b) = (norm(a), norm(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 impl Default for Settings {
@@ -144,15 +302,25 @@ impl Default for Settings {
             device_gray: false,
             debug: false,
             conformance_check: false,
+            hot_folders: Vec::new(),
         }
     }
 }
+
+/// "Valore K" from which the black stays solid (nothing to rewrite). The field moves in whole
+/// percent, so 99 % is still a change: only 100 % leaves the black as it is.
+pub const K_SOLID: f32 = 0.995;
 
 fn finite_or(v: f64, fallback: f64) -> f64 {
     if v.is_finite() { v } else { fallback }
 }
 
 impl Settings {
+    /// "Inchiostro K" is on and asks for a value below solid black.
+    pub fn rewrites_black(&self) -> bool {
+        self.rewrite_black && self.mask_black_level < K_SOLID
+    }
+
     /// True when `next` changes something a running job uses (anything but the language, the
     /// last folder and the recent files): such changes wait for the job to end.
     pub fn changes_processing(&self, next: &Settings) -> bool {
@@ -160,6 +328,8 @@ impl Settings {
         probe.language.clone_from(&self.language);
         probe.last_path.clone_from(&self.last_path);
         probe.recent_files.clone_from(&self.recent_files);
+        // hot folders: their jobs take a snapshot at the start; changes count from the next PDF
+        probe.hot_folders.clone_from(&self.hot_folders);
         probe != *self
     }
 
@@ -225,6 +395,32 @@ impl Settings {
             }
         }
         self.recent_files = deduped;
+
+        // hot folders: safe options, a unique id each, no root shared with or inside another
+        // (the later one is switched off; its path stays, so the operator sees what to fix)
+        let printers = self.printers.clone();
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..self.hot_folders.len() {
+            let hf = &mut self.hot_folders[i];
+            hf.sanitize(&printers);
+            if hf.id.trim().is_empty() || !ids.insert(hf.id.clone()) {
+                hf.id = new_hot_folder_id();
+                ids.insert(hf.id.clone());
+            }
+            if hf.name.is_empty() {
+                hf.name = Path::new(&hf.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            }
+            if hf.path.is_empty() {
+                hf.enabled = false;
+            }
+        }
+        for i in 0..self.hot_folders.len() {
+            let clash = !self.hot_folders[i].path.is_empty()
+                && self.hot_folders[..i].iter().any(|o| !o.path.is_empty() && hot_paths_overlap(&o.path, &self.hot_folders[i].path));
+            if clash {
+                self.hot_folders[i].enabled = false;
+            }
+        }
     }
 
     /// "it" or "en": the saved choice, else the system language (English → en, anything else → it).
@@ -288,7 +484,7 @@ impl Settings {
         // 0.2.1 it worked whenever it was below 100 %.
         if !file.contains_key("rewriteBlack") {
             let from_java = !file.contains_key("printers");
-            s.rewrite_black = s.mask_black_level < 0.99 && (!from_java || s.lighten_solid_blacks);
+            s.rewrite_black = s.mask_black_level < K_SOLID && (!from_java || s.lighten_solid_blacks);
         }
         s.sanitize();
         let issue = (!rejected.is_empty()).then(|| {
@@ -344,6 +540,7 @@ impl Settings {
             language: self.language.clone(),
             last_path: self.last_path.clone(),
             recent_files: self.recent_files.clone(),
+            hot_folders: self.hot_folders.clone(),
             ..Settings::default()
         }
     }
@@ -599,5 +796,68 @@ mod tests {
         assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
         assert_eq!(s.recent_files[0], "/a.pdf");
         assert_eq!(s.recent_files[9], "/f8.pdf");
+    }
+
+    #[test]
+    fn hot_folders_round_trip_and_old_files() {
+        let path = temp_file("hot_rt.json");
+        // an old file without hotFolders
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({ "selectedPrinter": 0 }).to_string()).unwrap();
+        assert!(Settings::load(&path).hot_folders.is_empty());
+        let mut s = Settings::default();
+        let mut hf = HotFolder::from_settings(&s);
+        hf.path = "/tmp/jbj-hot-a".into();
+        hf.enabled = true;
+        s.hot_folders.push(hf);
+        s.sanitize();
+        s.save(&path).unwrap();
+        let back = Settings::load(&path);
+        assert_eq!(back.hot_folders.len(), 1);
+        assert_eq!(back.hot_folders[0], s.hot_folders[0]);
+        assert!(back.hot_folders[0].id.starts_with("hf-"));
+        assert_eq!(back.hot_folders[0].name, "jbj-hot-a", "named after its folder");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hot_folder_sanitize_and_job_settings() {
+        let mut printers = default_printers();
+        let mut hf = HotFolder { printer_name: "HP Indigo 7K/12K/15K/100K".into(), printer_x: 1.0, printer_y: 1.0, ..HotFolder::default() };
+        hf.black_coverage = 7.0;
+        hf.algorithm = "nope".into();
+        hf.output_prefix = " a/b: ".into();
+        hf.sanitize(&printers);
+        assert_eq!((hf.printer_x, hf.printer_y), (812.8, 812.8), "dpi from the printer of that name");
+        assert_eq!(hf.black_coverage, 1.0);
+        assert_eq!(hf.algorithm, "copydot");
+        assert_eq!(hf.output_prefix, "ab", "path separators filtered, empty allowed");
+        // the printer renamed or removed: the last dpi stay
+        printers.retain(|p| !p.name.starts_with("HP Indigo 7K"));
+        hf.sanitize(&printers);
+        assert_eq!((hf.printer_x, hf.printer_y), (812.8, 812.8));
+        let js = hf.to_job_settings("it");
+        assert_eq!(js.printers.len(), 1);
+        assert_eq!((js.printers[0].x, js.selected_printer), (812.8, 0));
+        assert!(js.hot_folders.is_empty());
+        assert_eq!(js.output_prefix, "ab");
+    }
+
+    #[test]
+    fn overlapping_hot_roots_are_switched_off_and_reset_keeps_them() {
+        let mut s = Settings::default();
+        for p in ["/tmp/jbj-hot-root", "/tmp/jbj-hot-root/IN", "/tmp/jbj-hot-other"] {
+            s.hot_folders.push(HotFolder { path: p.into(), enabled: true, ..HotFolder::default() });
+        }
+        s.hot_folders.push(HotFolder { path: String::new(), enabled: true, ..HotFolder::default() });
+        s.sanitize();
+        let on: Vec<bool> = s.hot_folders.iter().map(|h| h.enabled).collect();
+        assert_eq!(on, vec![true, false, true, false]);
+        let ids: std::collections::HashSet<&String> = s.hot_folders.iter().map(|h| &h.id).collect();
+        assert_eq!(ids.len(), 4, "unique ids");
+        assert_eq!(s.reset().hot_folders, s.hot_folders, "reset keeps the hot folders");
+        let mut next = s.clone();
+        next.hot_folders[0].debug = true;
+        assert!(!s.changes_processing(&next), "hot folder changes never block a manual job");
     }
 }

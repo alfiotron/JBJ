@@ -129,6 +129,31 @@ const TRIM_MARGIN_PT: f64 = 1.5;
 const REMOVED_DIFF: u8 = 48;
 const REMOVED_MIN_PX: usize = 16;
 
+// ── presence check (always on when the conformance check is off) ──
+// Not a quality check: is every resampled image in the output, in its place, readable and not
+// hidden? Renders at 72 dpi; thresholds far from what resampling and the black settings do.
+/// Render scale of the presence check (1 = 72 dpi).
+const PRESENCE_SCALE: f32 = 1.0;
+/// Correlation below which the image is not the original one (damaged, misplaced, other pixels).
+const PRESENCE_NCC_MIN: f64 = 0.5;
+/// Inked cells (one 72 dpi pixel ≈ 0.35 mm) that may lose all their ink before a part of the
+/// image counts as covered or missing: at least this many, and this share of the inked cells.
+const PRESENCE_LOST_MIN: usize = 16;
+const PRESENCE_LOST_FRACTION: f64 = 0.05;
+/// Mean change (absolute ink) below which the original image shows nothing on its page.
+const PRESENCE_FLAT_INK: f64 = 0.02;
+/// Mean change an image that showed nothing may make in the output.
+const PRESENCE_APPEAR: f64 = 0.05;
+/// Least contrast a zone must hold (summed over its cells) to be judged.
+const PRESENCE_ZONE_MIN_SIGNAL: f64 = 1.0;
+/// Below this visibility of the output, and when the output keeps less than
+/// [`PRESENCE_SHAPE_MIN_RATIO`] of the original's, the shape is not compared (too few grey levels).
+const PRESENCE_SHAPE_MIN_VIS: f64 = 0.04;
+const PRESENCE_SHAPE_MIN_RATIO: f64 = 0.25;
+/// Share of its original visibility (times the least the settings allow) a zone must keep: a part
+/// missing or covered keeps next to nothing, a change of tone keeps much more.
+const PRESENCE_ZONE_KEEP: f64 = 0.25;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConformanceFailureKind {
     /// Texts, balloons, clipping paths or other non-bitmap graphics changed.
@@ -137,6 +162,8 @@ pub enum ConformanceFailureKind {
     Image,
     /// An image removed as outside the trim box had ink inside it.
     Removal,
+    /// Presence check: a resampled image is missing, covered, damaged or out of place.
+    Presence,
 }
 
 /// 8-bit grayscale buffer (for the debug TIFFs).
@@ -210,6 +237,11 @@ pub struct ConformancePlan {
     pub touched_out_xobjects: HashSet<ObjectId>,
     pub replaced_images: Vec<ReplacedImageCheck>,
     pub removed_draws: Vec<RemovedDraw>,
+    /// The original image XObject of each entry of `replaced_images` (same order; may be
+    /// shorter, e.g. in tests: then no draw is isolated).
+    pub replaced_orig_xobjects: Vec<Option<ObjectId>>,
+    /// Output image XObjects that replace each original one (ids of `out_doc`).
+    pub out_xobjects_of: HashMap<ObjectId, HashSet<ObjectId>>,
 }
 
 #[derive(Debug)]
@@ -471,9 +503,14 @@ impl Raster {
 }
 
 fn page_scale(page: &Page<'_>) -> f32 {
+    page_scale_at(page, RENDER_SCALE)
+}
+
+/// [`page_scale`] for a base scale other than [`RENDER_SCALE`] (same pixel and size caps).
+fn page_scale_at(page: &Page<'_>, base: f32) -> f32 {
     let (w, h) = page.render_dimensions();
     let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
-    let s = f64::from(RENDER_SCALE);
+    let s = f64::from(base);
     let mut scale = s;
     if w * h * s * s > MAX_RENDER_PIXELS {
         scale = (MAX_RENDER_PIXELS / (w * h)).sqrt();
@@ -589,6 +626,90 @@ fn calibrate(k: f64) -> Option<[f32; 4]> {
     let l = r.luma();
     let at = |x: usize| 1.0 - f32::from(l[10 * r.w + x]) / 255.0;
     Some([at(10), at(30), at(50), at(70)])
+}
+
+/// Copies `obj` from `src` into `dst`, following references (streams become new indirect
+/// objects of `dst`), up to a small depth.
+fn copy_into(src: &Document, obj: &Object, dst: &mut Document, depth: u8) -> Object {
+    let o = match obj {
+        Object::Reference(id) => match src.get_object(*id) {
+            Ok(o) => o,
+            Err(_) => return Object::Null,
+        },
+        o => o,
+    };
+    if depth > 12 {
+        return Object::Null;
+    }
+    match o {
+        Object::Array(a) => Object::Array(a.iter().map(|x| copy_into(src, x, dst, depth + 1)).collect()),
+        Object::Dictionary(d) => {
+            let mut out = lopdf::Dictionary::new();
+            for (k, v) in d.iter() {
+                out.set(k.clone(), copy_into(src, v, dst, depth + 1));
+            }
+            Object::Dictionary(out)
+        }
+        Object::Stream(st) => {
+            let mut dict = lopdf::Dictionary::new();
+            for (k, v) in st.dict.iter() {
+                dict.set(k.clone(), copy_into(src, v, dst, depth + 1));
+            }
+            let id = dst.add_object(Stream::new(dict, st.content.clone()).with_compression(false));
+            Object::Reference(id)
+        }
+        other => other.clone(),
+    }
+}
+
+/// True when a `/Separation /Black` colour space prints its tints as tints: its alternate,
+/// drawn by hayro, follows the same curve as `0 0 0 t k` or `1−t g` (within 0.08 of the full
+/// tint). Some layout programs export 1-bit art with a threshold instead (`t ≤ 0.5 → no ink,
+/// else 100 K`): any flow that uses the alternate (proofs, RIPs converting to composite) would
+/// print a K value below 50 % as nothing and above it as solid black. Changing the tint of
+/// such a black is not safe. Results are cached per colour space.
+pub fn separation_black_follows_tint(doc: &Document, sep: &Object) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let mut probe = Document::with_version("1.4");
+    let cs = copy_into(doc, sep, &mut probe, 0);
+    let key = format!("{cs:?}|{:?}", probe.objects.values().collect::<Vec<_>>());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&v) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return v;
+    }
+    const TINTS: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 1.0];
+    let mut content = String::new();
+    for (i, t) in TINTS.iter().enumerate() {
+        let x = i as f64 * 20.0;
+        content.push_str(&format!("/CS0 cs {t:.3} scn {x} 0 20 20 re f 0 0 0 {t:.3} k {x} 20 20 20 re f {:.3} g {x} 40 20 20 re f ", 1.0 - t));
+    }
+    let cid = probe.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let pages_id = probe.new_object_id();
+    let page_id = probe.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id, "Contents" => cid,
+        "MediaBox" => vec![0.into(), 0.into(), (20 * TINTS.len() as i64).into(), 60.into()],
+        "Resources" => dictionary! { "ColorSpace" => dictionary! { "CS0" => cs } },
+    });
+    probe.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }));
+    let catalog = probe.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    probe.trailer.set("Root", catalog);
+    let result = (|| {
+        let pdf = open_pdf(owned_doc_to_pdf_bytes(probe).ok()?).ok()?;
+        let r = render_page(&pdf, 1, Some(1.0)).ok()?;
+        let l = r.luma();
+        // rows from the top: gray (y 40–60) at 10, K (20–40) at 30, separation (0–20) at 50
+        let ink = |i: usize, row: usize| 1.0 - f64::from(l[row * r.w + i * 20 + 10]) / 255.0;
+        let series = |row: usize| TINTS.iter().enumerate().map(|(i, _)| ink(i, row)).collect::<Vec<f64>>();
+        let (sep, k, g) = (series(50), series(30), series(10));
+        let norm = |v: &[f64]| -> Option<Vec<f64>> { let full = *v.last()?; (full > 0.05).then(|| v.iter().map(|x| x / full).collect()) };
+        let (sep, k, g) = (norm(&sep)?, norm(&k)?, norm(&g)?);
+        let follows = |refc: &[f64]| sep.iter().zip(refc).all(|(a, b)| (a - b).abs() <= 0.08);
+        Some(follows(&k) || follows(&g))
+    })()
+    .unwrap_or(false);
+    cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, result);
+    result
 }
 
 // ───────────────────────────── image filters ─────────────────────────────
@@ -1074,6 +1195,9 @@ pub struct ImageMetrics {
     /// Mean and peak smoothed distance from the band over that patch.
     pub patch_mean: f64,
     pub patch_peak: f64,
+    /// Presence check: the original image shows nothing in the renders while the output does
+    /// (a blank image printed, or a rasterizer limit on the original): not verifiable.
+    pub unverified: bool,
 }
 
 impl std::fmt::Display for ImageMetrics {
@@ -1226,14 +1350,11 @@ fn largest_patch(a_e: &[f32], a_o: &[f32], gw: usize, gh: usize, band: &dyn Fn(f
     best
 }
 
-/// Check 2B on the page renders, reduced by area averaging to a coarse grid over the bitmap:
-/// not pixel identity (a resampled bitmap never is), but "the bitmap is still there, readable,
-/// the right way round, with the right colour, as the settings allow". Catches polarity,
-/// mirroring, rotation, garbage, truncation, blank / solid output, a bitmap that ended up
-/// under an opaque box, and a coloured stencil printed black.
-fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders<'_>) -> Result<ImageMetrics, ConformanceError> {
-    let PageRenders { w, h, to_px: t, nb, orig, out, luma_orig: e, luma_out: o } = *pr;
-    let s = cx.settings;
+/// The pixels of a replaced draw on the page renders, without its anti-aliased border, and a
+/// label for messages. A draw in a tiling pattern paints beyond its cell: its region is where
+/// any of `with` differs from the page without bitmaps `nb`. `None`: outside the page, too
+/// small to judge, or (tiled) painting nothing.
+fn draw_region(c: &ReplacedImageCheck, t: &[f64; 6], w: usize, h: usize, nb: &[u8], with: &[&[u8]]) -> Option<(Region, String)> {
     let lum = |rgba: &[u8], i: usize| (u32::from(rgba[i * 4]) * 299 + u32::from(rgba[i * 4 + 1]) * 587 + u32::from(rgba[i * 4 + 2]) * 114) / 1000;
     let (mut r, what) = if c.tiled {
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
@@ -1241,7 +1362,7 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
             for x in 0..w {
                 let i = y * w + x;
                 let bg = lum(nb, i);
-                if lum(orig, i).abs_diff(bg) > 2 || lum(out, i).abs_diff(bg) > 2 {
+                if with.iter().any(|img| lum(img, i).abs_diff(bg) > 2) {
                     x0 = x0.min(x);
                     y0 = y0.min(y);
                     x1 = x1.max(x + 1);
@@ -1250,7 +1371,7 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
             }
         }
         if x0 >= x1 || y0 >= y1 {
-            return Ok(ImageMetrics { page: cx.page, ..Default::default() });
+            return None;
         }
         (Region { x0, y0, x1, y1 }, "tiled pattern image".to_string())
     } else {
@@ -1274,8 +1395,22 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
         r.y1 -= 1;
     }
     if r.x1 <= r.x0 + 1 || r.y1 <= r.y0 + 1 {
-        return Ok(ImageMetrics { page: cx.page, ..Default::default() }); // outside the page or too small to judge
+        return None;
     }
+    Some((r, what))
+}
+
+/// Check 2B on the page renders, reduced by area averaging to a coarse grid over the bitmap:
+/// not pixel identity (a resampled bitmap never is), but "the bitmap is still there, readable,
+/// the right way round, with the right colour, as the settings allow". Catches polarity,
+/// mirroring, rotation, garbage, truncation, blank / solid output, a bitmap that ended up
+/// under an opaque box, and a coloured stencil printed black.
+fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders<'_>) -> Result<ImageMetrics, ConformanceError> {
+    let PageRenders { w, h, to_px: t, nb, orig, out, luma_orig: e, luma_out: o } = *pr;
+    let s = cx.settings;
+    let Some((r, what)) = draw_region(c, t, w, h, nb, &[orig, out]) else {
+        return Ok(ImageMetrics { page: cx.page, ..Default::default() }); // outside the page or too small to judge
+    };
 
     // ── reduce: about 72 dpi, between GRID_MIN and GRID_MAX cells on the long side ──
     let long = r.w().max(r.h());
@@ -1439,6 +1574,219 @@ fn check_image_visual(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PageRenders
     Ok(m)
 }
 
+/// The renders of one draw for the presence check (RGBA, same size): expected original and
+/// output, each with and without the image (without every touched image, or without this one
+/// only when it overlaps another replaced draw).
+struct PresenceRenders<'a> {
+    w: usize,
+    h: usize,
+    to_px: &'a [f64; 6],
+    orig_base: &'a [u8],
+    orig: &'a [u8],
+    out_base: &'a [u8],
+    out: &'a [u8],
+}
+
+/// Presence check of one replaced draw, on 72 dpi pixels: what the image changes on its page
+/// (the page minus the same page without it), original against output. It fails only when the
+/// resampled image is not there: not written, hidden under something opaque, blank or solid,
+/// inverted, other pixels, or a part of it gone. How well it was resampled is not judged (that
+/// is the conformance check).
+fn check_image_presence(cx: &PageCtx<'_>, c: &ReplacedImageCheck, pr: &PresenceRenders<'_>) -> Result<ImageMetrics, ConformanceError> {
+    let PresenceRenders { w, h, to_px: t, orig_base, orig, out_base, out } = *pr;
+    let s = cx.settings;
+    let Some((r, what)) = draw_region(c, t, w, h, orig_base, &[orig, out]) else {
+        return Ok(ImageMetrics { page: cx.page, ..Default::default() });
+    };
+    let long = r.w().max(r.h());
+    let cell = if long > GRID_MAX { long.div_ceil(GRID_MAX) } else { 1 };
+    let (gw, gh) = (r.w().div_ceil(cell), r.h().div_ceil(cell));
+    // signed change of ink (1 − luma) the image makes: positive where it prints, negative where
+    // an opaque image or a white mask lightens what is under it
+    let added = |with: &[u8], without: &[u8]| -> Vec<f32> {
+        let (a, b) = (reduce(with, w, r, cell, (gw, gh)), reduce(without, w, r, cell, (gw, gh)));
+        a.iter().zip(&b).map(|(&x, &y)| ink_of(x) - ink_of(y)).collect()
+    };
+    let (d_e, d_o) = (added(orig, orig_base), added(out, out_base));
+    let n = d_e.len() as f64;
+    let mean_abs = |g: &[f32]| g.iter().map(|&v| f64::from(v.abs())).sum::<f64>() / n;
+    let mut m = ImageMetrics {
+        page: cx.page,
+        grid: (gw, gh, cell),
+        // here: how visible the image is (mean absolute change), original and output
+        ink_orig: mean_abs(&d_e),
+        ink_out: mean_abs(&d_o),
+        diff_pct: d_e.iter().zip(&d_o).map(|(&a, &b)| f64::from((a - b).abs())).sum::<f64>() / n * 100.0,
+        ..Default::default()
+    };
+    let fail = |m: &ImageMetrics, msg: String| {
+        cx.fail(ConformanceFailureKind::Presence, format!("{what}: {msg} [{m}]"), || {
+            let luma = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8).collect::<Vec<u8>>();
+            debug_triple(&luma(orig), &luma(out), w, h)
+        })
+    };
+    // the black settings may lower the contrast (K value, DeviceGray, holes), never remove it
+    let holes = if s.lighten_solid_blacks { s.black_coverage.clamp(0.0, 1.0) as f32 } else { 1.0 };
+    let r_lo = (cx.ink.lo * holes).clamp(0.0, 1.0);
+    let (vis_e, vis_o) = (m.ink_orig, m.ink_out);
+
+    // ── visibility ──
+    if vis_e < PRESENCE_FLAT_INK {
+        // the original image shows nothing here (blank, or hidden). If the output does show
+        // something, either a blank image came out printed or the rasterizer could not draw the
+        // original (inherited resources it does not follow, …): the renders cannot tell which,
+        // so the draw is reported as not verifiable instead of stopping a good book
+        m.unverified = vis_o > PRESENCE_APPEAR;
+        return Ok(m);
+    }
+    if vis_o < 0.5 * f64::from(r_lo) * vis_e {
+        m.ncc = Some(0.0);
+        return Err(fail(&m, format!("the resampled image is missing, covered or blank (change {vis_o:.3}, original {vis_e:.3})")));
+    }
+    // the same, zone by zone (up to 4×4, at least 8 cells a side): a part of the image hidden or
+    // gone, also on line art too fine or a tone too even to show any shape at 72 dpi
+    {
+        let (zx, zy) = ((gw / 8).clamp(1, 4), (gh / 8).clamp(1, 4));
+        let mut zones = vec![(0f64, 0f64); zx * zy];
+        for y in 0..gh {
+            for x in 0..gw {
+                let i = y * gw + x;
+                let z = &mut zones[(y * zy / gh) * zx + x * zx / gw];
+                z.0 += f64::from(d_e[i].abs());
+                z.1 += f64::from(d_o[i].abs());
+            }
+        }
+        let total: f64 = zones.iter().map(|z| z.0).sum();
+        let min_signal = PRESENCE_ZONE_MIN_SIGNAL.max(0.25 * total / zones.len() as f64);
+        if let Some((zi, z)) = zones.iter().enumerate().filter(|(_, z)| z.0 >= min_signal).find(|(_, z)| z.1 < PRESENCE_ZONE_KEEP * f64::from(r_lo) * z.0) {
+            m.worst_zone = 1.0 - z.1 / z.0;
+            return Err(fail(&m, format!("part of the resampled image is missing or covered (zone {} of {}×{} shows {:.0} % of the original)", zi + 1, zx, zy, 100.0 * z.1 / z.0)));
+        }
+    }
+    // shape comparisons need contrast: when the settings took most of it away (K 10 % with the
+    // screen leaves a few grey levels at 72 dpi) the shape is noise, and the visibility checks
+    // above are what can be judged
+    if vis_o < PRESENCE_SHAPE_MIN_VIS && vis_o < PRESENCE_SHAPE_MIN_RATIO * vis_e {
+        return Ok(m);
+    }
+    // shape comparisons: with the screen, solid blacks legitimately lighten down to its coverage
+    // while thin whites keep their black edges, which may even reverse the shading at 72 dpi.
+    // Above the coverage everything counts as solid black, in the original and in the output.
+    let (d_e, d_o) = if s.lighten_solid_blacks && holes < 1.0 {
+        let (se, so) = (holes, r_lo);
+        (d_e.iter().map(|&v| v.min(se)).collect::<Vec<f32>>(), d_o.iter().map(|&v| v.min(so)).collect::<Vec<f32>>())
+    } else {
+        (d_e, d_o)
+    };
+    let (b_e, b_o) = (blur3(&d_e, gw, gh), blur3(&d_o, gw, gh));
+    let std_e = grid_std(&b_e);
+    if std_e <= FLAT_STD {
+        // uniform even at 72 dpi (a screen tone, a flat tint): only how visible it is
+        if vis_o > (vis_e * f64::from(cx.ink.hi.max(1.0)) * 1.5 + 0.05).min(1.0) {
+            return Err(fail(&m, format!("the resampled image is damaged (change {vis_o:.3}, original {vis_e:.3})")));
+        }
+        return Ok(m);
+    }
+
+    // ── the same picture ──
+    let ncc = grid_ncc_raw(&b_e, &b_o).unwrap_or(0.0);
+    m.ncc = Some(ncc);
+    if ncc < 0.0 {
+        return Err(fail(&m, format!("the resampled image is inverted (NCC {ncc:.3})")));
+    }
+    if ncc < PRESENCE_NCC_MIN {
+        return Err(fail(&m, format!("the resampled image is damaged or out of place (NCC {ncc:.3} < {PRESENCE_NCC_MIN})")));
+    }
+
+    // ── a part hidden or missing ──
+    // The output is the original scaled by what the settings do (K value, DeviceGray, screen; an
+    // opaque image over a tint also shifts it): fitted as out ≈ k·orig + b.
+    let mean = |g: &[f32]| g.iter().map(|&v| f64::from(v)).sum::<f64>() / g.len() as f64;
+    let (mean_e, mean_o) = (mean(&b_e), mean(&b_o));
+    let (mut cov, mut var) = (0f64, 0f64);
+    for (&ve, &vo) in b_e.iter().zip(&b_o) {
+        cov += (f64::from(ve) - mean_e) * (f64::from(vo) - mean_o);
+        var += (f64::from(ve) - mean_e).powi(2);
+    }
+    let k = if var > 0.0 { cov / var } else { 0.0 };
+    // inner cells (all 8 neighbours inked too: a correct resample moves the outline by a
+    //     fraction of a pixel, a good share of the cells of a small image) that lost more than
+    //     half of the contrast the fit expects there
+    let inked_at = |x: usize, y: usize| f64::from(b_e[y * gw + x]) > mean_e + std_e;
+    let inked: Vec<usize> = (0..b_e.len())
+        .filter(|&i| {
+            let (x, y) = (i % gw, i / gw);
+            x > 0 && y > 0 && x + 1 < gw && y + 1 < gh && (y - 1..=y + 1).all(|yy| (x - 1..=x + 1).all(|xx| inked_at(xx, yy)))
+        })
+        .collect();
+    m.cells_lost = inked.iter().filter(|&&i| f64::from(b_o[i]) - mean_o < 0.5 * k * (f64::from(b_e[i]) - mean_e)).count();
+    let lost_max = PRESENCE_LOST_MIN.max((inked.len() as f64 * PRESENCE_LOST_FRACTION) as usize);
+    if m.cells_lost >= lost_max {
+        return Err(fail(&m, format!("part of the resampled image is missing or covered ({} of {} inked cells lost)", m.cells_lost, inked.len())));
+    }
+    Ok(m)
+}
+
+fn check_page_presence(
+    docs: &Docs,
+    page: u32,
+    checks: &[&ReplacedImageCheck],
+    isolate: &[Option<ObjectId>],
+    cx: &PageCtx<'_>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ImageMetrics>, ConformanceError> {
+    let cancelled = || if cancel.load(Ordering::Relaxed) { Err(ConformanceError::Cancelled) } else { Ok(()) };
+    let scale = {
+        let pages = docs.out.pages();
+        let p = pages.get(page as usize - 1).ok_or_else(|| ConformanceError::Internal(format!("page {page} missing in the processed render")))?;
+        page_scale_at(p, PRESENCE_SCALE)
+    };
+    let render = |pdf: &Pdf| render_page(pdf, page, Some(scale)).map_err(ConformanceError::Internal);
+    let e_nb = render(&docs.orig_nb)?;
+    cancelled()?;
+    let e = render(&docs.orig_exp)?;
+    cancelled()?;
+    let o_nb = render(&docs.out_nb)?;
+    cancelled()?;
+    let o = render(&docs.out)?;
+    cancelled()?;
+    let size_ok = |r: &Raster| (r.w, r.h) == (e.w, e.h);
+    if !size_ok(&e_nb) || !size_ok(&o_nb) || !size_ok(&o) {
+        return Err(cx.fail(ConformanceFailureKind::Presence, "page size changed".into(), empty_debug));
+    }
+    // pages without one image, rendered once per image
+    let mut iso_renders: HashMap<ObjectId, (Raster, Raster)> = HashMap::new();
+    let mut metrics = Vec::new();
+    let mut checked_tiled = false;
+    for (k, c) in checks.iter().enumerate() {
+        if c.tiled {
+            if checked_tiled {
+                continue;
+            }
+            checked_tiled = true;
+        }
+        cancelled()?;
+        let iso = isolate.get(k).copied().flatten().and_then(|id| docs.isolated.get(&id).map(|d| (id, d)));
+        let (orig_base, out_base) = match iso {
+            Some((id, (de, dout))) => {
+                if let std::collections::hash_map::Entry::Vacant(slot) = iso_renders.entry(id) {
+                    let (a, b) = (render(de)?, render(dout)?);
+                    if !size_ok(&a) || !size_ok(&b) {
+                        return Err(cx.fail(ConformanceFailureKind::Presence, "page size changed".into(), empty_debug));
+                    }
+                    slot.insert((a, b));
+                }
+                let (a, b) = &iso_renders[&id];
+                (&a.rgba, &b.rgba)
+            }
+            None => (&e_nb.rgba, &o_nb.rgba),
+        };
+        let pr = PresenceRenders { w: e.w, h: e.h, to_px: &e.to_px, orig_base, orig: &e.rgba, out_base, out: &o.rgba };
+        metrics.push(check_image_presence(cx, c, &pr)?);
+    }
+    Ok(metrics)
+}
+
 struct Docs {
     orig_nb: Pdf,
     out_nb: Pdf,
@@ -1447,6 +1795,9 @@ struct Docs {
     /// The original as it is (only pages with removals), and their trim boxes.
     orig_true: Option<Pdf>,
     trims: HashMap<u32, Rect>,
+    /// Presence check, overlapping draws: expected original and output without that one image
+    /// (key: the original image XObject).
+    isolated: HashMap<ObjectId, (Pdf, Pdf)>,
 }
 
 fn check_page(docs: &Docs, page: u32, checks: &[&ReplacedImageCheck], cx: &PageCtx<'_>, cancel: &AtomicBool) -> Result<Vec<ImageMetrics>, ConformanceError> {
@@ -1591,7 +1942,7 @@ impl Original {
 /// [`Original`]). Returns the pages verified and what check 2B measured on each replaced draw
 /// (page order).
 pub fn verify_modified_pages_report(
-    mut orig: Original,
+    orig: Original,
     out_doc: &Document,
     plan: &ConformancePlan,
     settings: &Settings,
@@ -1599,7 +1950,62 @@ pub fn verify_modified_pages_report(
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(usize, Vec<ImageMetrics>), ConformanceError> {
+    verify_pages(orig, out_doc, plan, settings, capture_debug, cancel, progress, Level::Full)
+}
+
+/// Rough bytes of rendering one page for the presence check: hayro decodes each touched
+/// bitmap at full resolution to RGBA, in the expected original and in the output.
+fn presence_render_bytes(checks: &[&ReplacedImageCheck]) -> u64 {
+    let px: f64 = checks
+        .iter()
+        .map(|c| {
+            let [a, b, cc, d, ..] = c.orig_ctm;
+            let out = (a * d - b * cc).abs() * (c.page_res_x / 72.0) * (c.page_res_y / 72.0);
+            out * (1.0 + c.resize_factor.clamp(0.0, 16.0).powi(2))
+        })
+        .sum();
+    (px * 4.0) as u64 + (64 << 20)
+}
+
+/// The presence check, always on when the conformance check is off: on every page with a
+/// resampled image, each one must be in the output, in its place, readable and visible
+/// (renders at 72 dpi, see [`check_image_presence`]). Returns the pages checked and the
+/// measures of each replaced draw.
+pub fn verify_presence_report(
+    orig: Original,
+    out_doc: &Document,
+    plan: &ConformancePlan,
+    settings: &Settings,
+    capture_debug: bool,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(usize, Vec<ImageMetrics>), ConformanceError> {
+    verify_pages(orig, out_doc, plan, settings, capture_debug, cancel, progress, Level::Presence)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// The conformance check: every modified page, all checks, 144 dpi.
+    Full,
+    /// The presence check: pages with resampled images only, 72 dpi.
+    Presence,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_pages(
+    mut orig: Original,
+    out_doc: &Document,
+    plan: &ConformancePlan,
+    settings: &Settings,
+    capture_debug: bool,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    level: Level,
+) -> Result<(usize, Vec<ImageMetrics>), ConformanceError> {
     let mut pages = plan.modified_pages.clone();
+    if level == Level::Presence {
+        pages = plan.replaced_images.iter().map(|c| c.page).collect();
+    }
     pages.sort_unstable();
     pages.dedup();
     pages.retain(|&p| p > 0);
@@ -1615,7 +2021,8 @@ pub fn verify_modified_pages_report(
     let keep_set: HashSet<u32> = pages.iter().copied().collect();
 
     // pages with removals: their trim boxes, for check 3
-    let removal_pages: HashSet<u32> = plan.removed_draws.iter().map(|r| r.page).filter(|p| keep_set.contains(p)).collect();
+    let removal_pages: HashSet<u32> =
+        if level == Level::Presence { HashSet::new() } else { plan.removed_draws.iter().map(|r| r.page).filter(|p| keep_set.contains(p)).collect() };
     let mut trims: HashMap<u32, Rect> = HashMap::new();
     for (num, id) in orig.doc().get_pages() {
         if removal_pages.contains(&num) {
@@ -1633,6 +2040,26 @@ pub fn verify_modified_pages_report(
     let mut by_page: HashMap<u32, Vec<&ReplacedImageCheck>> = HashMap::new();
     for c in &plan.replaced_images {
         by_page.entry(c.page).or_default().push(c);
+    }
+    // presence check: draws overlapping another replaced draw of their page are judged against
+    // the page without that image only (the page without every touched image would mix the
+    // two contributions, and one image could vanish under the other's texture)
+    let mut isolate_by_page: HashMap<u32, Vec<Option<ObjectId>>> = HashMap::new();
+    for (i, c) in plan.replaced_images.iter().enumerate() {
+        let iso = (level == Level::Presence && !c.tiled)
+            .then(|| plan.replaced_orig_xobjects.get(i).copied().flatten())
+            .flatten()
+            .filter(|id| plan.out_xobjects_of.get(id).is_some_and(|o| !o.is_empty()))
+            .filter(|_| {
+                let r = Rect::placed(Affine::from_array(c.orig_ctm));
+                plan.replaced_images.iter().enumerate().any(|(j, d)| {
+                    j != i && d.page == c.page && !d.tiled && {
+                        let q = Rect::placed(Affine::from_array(d.orig_ctm));
+                        r.min_x.max(q.min_x) < r.max_x.min(q.max_x) && r.min_y.max(q.min_y) < r.max_y.min(q.max_y)
+                    }
+                })
+            });
+        isolate_by_page.entry(c.page).or_default().push(iso);
     }
 
     let total = pages.len();
@@ -1659,27 +2086,47 @@ pub fn verify_modified_pages_report(
         let orig_nb = open(without_images(&orig_block, &plan.touched_orig_xobjects))?;
         cancelled()?;
         let removed: Vec<RemovedDraw> = plan.removed_draws.iter().filter(|r| block_set.contains(&r.page)).cloned().collect();
-        let orig_exp = if removed.is_empty() { open(orig_block)? } else { open(expected_original(orig_block, &removed).map_err(ConformanceError::Internal)?)? };
+        let exp_doc = if removed.is_empty() { orig_block } else { expected_original(orig_block, &removed).map_err(ConformanceError::Internal)? };
         cancelled()?;
         let out_block = page_subset(out_doc, &block_set);
         let out_nb = open(without_images(&out_block, &plan.touched_out_xobjects))?;
         cancelled()?;
+        // pages without one image only, for the overlapping draws of the presence check
+        let mut isolated: HashMap<ObjectId, (Pdf, Pdf)> = HashMap::new();
+        for id in block.iter().filter_map(|p| isolate_by_page.get(p)).flatten().flatten() {
+            if isolated.contains_key(id) {
+                continue;
+            }
+            let outs = plan.out_xobjects_of.get(id).cloned().unwrap_or_default();
+            let e = open(without_images(&exp_doc, &HashSet::from([*id])))?;
+            let o = open(without_images(&out_block, &outs))?;
+            isolated.insert(*id, (e, o));
+            cancelled()?;
+        }
+        let orig_exp = open(exp_doc)?;
+        cancelled()?;
         let out = open(out_block)?;
         let block_trims: HashMap<u32, Rect> = trims.iter().filter(|(p, _)| block_set.contains(p)).map(|(p, r)| (*p, *r)).collect();
-        let docs = Docs { orig_nb, out_nb, orig_exp, out, orig_true, trims: block_trims };
+        let docs = Docs { orig_nb, out_nb, orig_exp, out, orig_true, trims: block_trims, isolated };
 
         let max_page_px = block
             .iter()
             .filter_map(|&p| docs.out.pages().get(p as usize - 1))
             .map(|page| {
                 let (pw, ph) = page.render_dimensions();
-                let s = f64::from(page_scale(page));
+                let s = f64::from(if level == Level::Presence { page_scale_at(page, PRESENCE_SCALE) } else { page_scale(page) });
                 f64::from(pw) * s * f64::from(ph) * s
             })
             .fold(0.0f64, f64::max);
         let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
         if max_page_px > 10_000_000.0 {
             threads = threads.min(2);
+        }
+        if level == Level::Presence {
+            // hayro decodes every bitmap at full resolution whatever the render scale: the
+            // threads together stay within half the engine budget (the job holds the rest)
+            let per_thread = block.iter().map(|p| presence_render_bytes(by_page.get(p).unwrap_or(&empty))).max().unwrap_or(0).max(1);
+            threads = threads.min(((crate::memory::engine_budget() / 2) / per_thread).clamp(1, 4) as usize);
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| ConformanceError::Internal(e.to_string()))?;
         pool.install(|| {
@@ -1689,7 +2136,11 @@ pub fn verify_modified_pages_report(
                 }
                 let cx = PageCtx { page, capture_debug, settings, ink };
                 let checks = by_page.get(&page).unwrap_or(&empty);
-                match check_page(&docs, page, checks, &cx, cancel) {
+                let checked = match level {
+                    Level::Full => check_page(&docs, page, checks, &cx, cancel),
+                    Level::Presence => check_page_presence(&docs, page, checks, isolate_by_page.get(&page).map_or(&[][..], |v| v.as_slice()), &cx, cancel),
+                };
+                match checked {
                     Ok(m) => {
                         all_metrics.lock().unwrap_or_else(|p| p.into_inner()).extend(m);
                         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1846,6 +2297,7 @@ mod tests {
                 tiled: false,
             }],
             removed_draws: vec![],
+            ..Default::default()
         };
         verify_modified_pages(orig, out, &plan, &Settings::default(), true, &AtomicBool::new(false), &|_, _| {})
     }
@@ -2047,6 +2499,7 @@ mod tests {
             touched_out_xobjects: [new_im].into_iter().collect(),
             replaced_images: vec![],
             removed_draws: vec![RemovedDraw { page: 1, page_id: page, owner_id: None, name_in_owner: "Strip".into(), occurrence: 0, path: vec![] }],
+            ..Default::default()
         };
         let ok = verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {});
         assert_eq!(ok.unwrap(), 1);
@@ -2076,6 +2529,7 @@ mod tests {
             touched_out_xobjects: [new_im].into_iter().collect(),
             replaced_images: vec![],
             removed_draws: vec![RemovedDraw { page: 1, page_id: page, owner_id: None, name_in_owner: "Strip".into(), occurrence: 0, path: vec![] }],
+            ..Default::default()
         };
         match verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {}) {
             Err(ConformanceError::Failed(f)) => assert_eq!(f.kind, ConformanceFailureKind::Removal, "{f:?}"),

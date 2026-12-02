@@ -207,7 +207,7 @@ fn run_manga(label: &str, settings: &Settings, with_gray: bool) -> (Summary, Doc
     write_manga_sample(&input, with_gray);
     let before = std::fs::read(&input).expect("read input");
     let phases: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings }, &AtomicBool::new(false), &Log::none(), &|p| {
+    let summary = run(JobInput { input: input.clone(), output: output.clone(), settings, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|p| {
         phases.lock().unwrap().push(p.phase);
     })
     .unwrap_or_else(|e| panic!("{label}: job failed: {e}"));
@@ -704,7 +704,7 @@ fn sheared_1bit_page_stays_untouched_byte_for_byte() {
     for (tag, conform_on, expected_verified) in [("off", false, 0usize), ("on", true, 1usize)] {
         let output = dir.path(&format!("Processed_storta_{tag}.pdf"));
         let settings = Settings { conformance_check: conform_on, ..e2e_settings(1200.0, 1200.0) };
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {})
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &settings, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
             .unwrap_or_else(|e| panic!("{tag}: {e}"));
         assert_eq!(sum.untouched_pages, vec![2], "{tag}: {sum:?}");
         assert_eq!(sum.verified_pages, expected_verified, "{tag}: {sum:?}");
@@ -757,7 +757,7 @@ fn refused_job_leaves_no_output_pdf() {
     let settings = Settings { debug: true, device_gray: true, ..e2e_settings(1200.0, 1200.0) };
     let ok_out = dir.path("ok").join("Processed_tint.pdf");
     std::fs::create_dir_all(ok_out.parent().unwrap()).unwrap();
-    let sum = run(JobInput { input: input.clone(), output: ok_out.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    let sum = run(JobInput { input: input.clone(), output: ok_out.clone(), settings: &settings, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
         .unwrap_or_else(|e| panic!("the tint must be left as it is: {e}"));
     assert_eq!(sum.device_gray, 1, "only the black line art of page 1, not the tinted gray: {sum:?}");
     let ok_doc = Document::load(&ok_out).unwrap();
@@ -771,7 +771,7 @@ fn refused_job_leaves_no_output_pdf() {
     std::fs::remove_dir_all(dir.path("ok")).unwrap();
 
     let result = jbj_lib::job::run_with_fault(
-        JobInput { input: input.clone(), output: output.clone(), settings: &settings },
+        JobInput { input: input.clone(), output: output.clone(), settings: &settings, copy_if_unchanged: false },
         jbj_lib::job::FaultAt { page: 2, fault: jbj_lib::job::Fault::InvertPixels },
         &AtomicBool::new(false),
         &Log::none(),
@@ -834,7 +834,7 @@ fn multiply_over_colored_background_with_blacks_passes() {
         device_gray: true,
         ..e2e_settings(1200.0, 1200.0)
     };
-    let sum = run(JobInput { input, output: output.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    let sum = run(JobInput { input, output: output.clone(), settings: &settings, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
         .expect("multiply backdrop with blacks should pass conformance");
     assert_eq!(sum.verified_pages, 1);
     assert!(output.is_file());
@@ -877,6 +877,7 @@ fn sparse_nearly_white_page_flipped_detail_is_blocked() {
             tiled: false,
         }],
         removed_draws: vec![],
+        ..Default::default()
     };
     let res = conform::verify_modified_pages(&orig, &out, &plan, &Settings::default(), false, &AtomicBool::new(false), &|_, _| {});
     assert!(matches!(res, Err(ConformanceError::Failed(f)) if f.page == 1 && (f.kind == ConformanceFailureKind::Overlay || f.kind == ConformanceFailureKind::Image)));
@@ -890,7 +891,7 @@ fn cancel_during_verification_leaves_no_output_pdf() {
     write_manga_sample(&input, false);
     let cancel = AtomicBool::new(false);
     let settings = e2e_settings(1200.0, 1200.0);
-    let result = run(JobInput { input, output: output.clone(), settings: &settings }, &cancel, &Log::none(), &|p| {
+    let result = run(JobInput { input, output: output.clone(), settings: &settings, copy_if_unchanged: false }, &cancel, &Log::none(), &|p| {
         if p.phase == "verify" {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -973,7 +974,7 @@ fn colored_and_uncolored_tiling_patterns_resample_and_pass_conformance() {
         device_gray: true,
         ..e2e_settings(1200.0, 1200.0)
     };
-    let sum = run(JobInput { input, output: output.clone(), settings: &settings }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    let sum = run(JobInput { input, output: output.clone(), settings: &settings, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
         .expect("tiling patterns should resample and pass hayro conformance");
     assert_eq!(sum.resampled, 2, "{sum:?}");
     assert_eq!(sum.verified_pages, 2, "{sum:?}");
@@ -1034,7 +1035,7 @@ fn e2e_removal_inside_a_shared_form_is_verified() {
     });
     let output = dir.path("Processed_forma.pdf");
     let s = e2e_settings(1200.0, 1200.0);
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (1, 1, 2), "{sum:?}");
     assert!(output.is_file());
 }
@@ -1061,7 +1062,7 @@ fn e2e_in_place_colour_change_is_verified() {
         let output = dir.path(&format!("Processed_{tag}.pdf"));
         let log_dir = dir.path(&format!("log_{tag}"));
         let log = Log::open(Some(&log_dir), false);
-        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s }, &AtomicBool::new(false), &log, &|_| {})
+        let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &log, &|_| {})
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!((sum.resampled, sum.verified_pages), (0, 1), "{label}: {sum:?}");
         assert!(sum.recolored + sum.device_gray >= 1, "{label}: {sum:?}");
@@ -1087,7 +1088,7 @@ fn e2e_image_with_ink_inside_the_trim_box_is_kept() {
     });
     let output = dir.path("Processed_striscia.pdf");
     let s = e2e_settings(1200.0, 1200.0);
-    let sum = run(JobInput { input, output: output.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    let sum = run(JobInput { input, output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
         .unwrap_or_else(|e| panic!("job refused: {e}"));
     assert_eq!((sum.removed, sum.resampled, sum.verified_pages), (0, 2, 1), "{sum:?}");
     assert!(output.exists());
@@ -1108,7 +1109,7 @@ fn art_form(doc: &mut Document, with_resources: bool) -> (ObjectId, ObjectId) {
 fn run_probe(dir: &TempDir, input: PathBuf, s: &Settings) -> Result<Summary, JobError> {
     let output = dir.path("Processed_probe.pdf");
     let _ = std::fs::remove_file(&output);
-    run(JobInput { input, output, settings: s }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    run(JobInput { input, output, settings: s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
 }
 
 /// The same form twice on one page: once inside the trim box, once in the bleed.
@@ -1364,12 +1365,12 @@ fn e2e_block_wise_verification_across_blocks() {
 
     let s = e2e_settings(1200.0, 1200.0);
     let out = dir.join("Processed_book40.pdf");
-    let sum = run(JobInput { input: input.clone(), output: out.clone(), settings: &s }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
+    let sum = run(JobInput { input: input.clone(), output: out.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
     assert_eq!((sum.resampled, sum.removed, sum.verified_pages), (40, 1, 40), "{sum:?}");
 
     let out_f = dir.join("Processed_book40_fault.pdf");
     let r = jbj_lib::job::run_with_fault(
-        JobInput { input, output: out_f.clone(), settings: &s },
+        JobInput { input, output: out_f.clone(), settings: &s, copy_if_unchanged: false },
         jbj_lib::job::FaultAt { page: 35, fault: jbj_lib::job::Fault::InvertPixels },
         &AtomicBool::new(false),
         &Log::none(),

@@ -57,7 +57,7 @@ export interface Analysis {
 /** Settings that change the scan result: when one changes, the open PDF is analysed again. */
 export function scanSignature(s: Settings): string {
   const p = s.printers[s.selectedPrinter];
-  return JSON.stringify([p?.x, p?.y, s.enableResize, s.enableRemoveStrips, s.grayscale, s.lightenSolidBlacks && s.blackCoverage < 1.0, s.rewriteBlack && s.maskBlackLevel < 0.99, s.deviceGray]);
+  return JSON.stringify([p?.x, p?.y, s.enableResize, s.enableRemoveStrips, s.grayscale, s.lightenSolidBlacks && s.blackCoverage < 1.0, s.rewriteBlack && s.maskBlackLevel < 0.995, s.deviceGray]);
 }
 
 /** Images that will really be processed (not removed, not unsupported, not on an untouched page). */

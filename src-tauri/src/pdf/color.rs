@@ -51,6 +51,14 @@ pub fn recolor_indexed_black_with_resources(
         return false;
     }
     let to255 = |v: f32| (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8;
+    // a Separation Black base whose alternate is a threshold: its tints are not safe to change
+    if base == "Separation:Black" {
+        let resolved = colorspace::resolve_object(doc, &cs_obj, resources);
+        let base_obj = resolved.as_array().ok().and_then(|a| a.get(1)).map(|b| colorspace::lookup_named(doc, b, resources).unwrap_or(b));
+        if !base_obj.is_some_and(|b| crate::pdf::conform::separation_black_follows_tint(doc, b)) {
+            return false;
+        }
+    }
     let mut new = lookup.clone();
     let mut changed = false;
     for i in 0..=hival as usize {
@@ -119,6 +127,10 @@ pub enum Space {
     Cmyk,
     /// Separation whose colorant is `Black`.
     SepBlack,
+    /// Separation `Black` whose alternate does not print tints as tints (a threshold, as some
+    /// layout programs export 1-bit art): black for the screen and DeviceGray, but its tint
+    /// is never changed (see [`crate::pdf::conform::separation_black_follows_tint`]).
+    SepBlackStep,
     /// Separation (spot), DeviceN, Indexed, Lab, Pattern, unknown: never treated as black.
     Other,
 }
@@ -153,7 +165,7 @@ impl Fill {
             (Space::DeviceGray | Space::Gray, 1) => zero(v[0]),
             (Space::DeviceRGB | Space::Rgb, 3) => v.iter().all(|&x| zero(x)),
             (Space::DeviceCMYK | Space::Cmyk, 4) => zero(v[0]) && zero(v[1]) && zero(v[2]) && full(v[3]),
-            (Space::SepBlack, 1) => full(v[0]),
+            (Space::SepBlack | Space::SepBlackStep, 1) => full(v[0]),
             _ => false,
         }
     }
@@ -209,7 +221,11 @@ pub fn space_of(doc: &Document, name: &[u8], resources: Option<&Dictionary>) -> 
     if let Ok(arr) = colorspace::resolve_object(doc, &obj, resources).as_array() {
         let item = |i: usize| arr.get(i).map(|o| doc.dereference(o).map(|(_, x)| x).unwrap_or(o)).and_then(|o| o.as_name().ok());
         if item(0) == Some(b"Separation".as_slice()) {
-            return if item(1) == Some(b"Black".as_slice()) { Space::SepBlack } else { Space::Other };
+            if item(1) != Some(b"Black".as_slice()) {
+                return Space::Other;
+            }
+            let sep = colorspace::resolve_object(doc, &obj, resources);
+            return if crate::pdf::conform::separation_black_follows_tint(doc, sep) { Space::SepBlack } else { Space::SepBlackStep };
         }
     }
     match colorspace::read(doc, &obj, resources, 0) {
@@ -234,7 +250,7 @@ fn initial_values(space: Space) -> Vec<f64> {
         Space::DeviceRGB | Space::Rgb => vec![0.0; 3],
         Space::DeviceCMYK => vec![0.0, 0.0, 0.0, 1.0],
         Space::Cmyk => vec![0.0; 4],
-        Space::SepBlack => vec![1.0],
+        Space::SepBlack | Space::SepBlackStep => vec![1.0],
         Space::Other => vec![],
     }
 }
@@ -332,14 +348,14 @@ pub fn fill_ops(current: &Fill, change: FillChange) -> Option<Vec<lopdf::content
     match change {
         FillChange::DeviceGray(level) => {
             let level = level.clamp(0.0, 1.0) as f64;
-            if current.op.is_none() && level >= 0.99 {
+            if current.op.is_none() && level >= crate::settings::K_SOLID as f64 {
                 return None; // default DeviceGray black is already right
             }
             Some(vec![Op::new("g", vec![real(1.0 - level)])])
         }
         FillChange::Recolor(level) => {
             let l = level as f64;
-            if l >= 0.99 {
+            if l >= crate::settings::K_SOLID as f64 || current.space == Space::SepBlackStep {
                 return None;
             }
             let v = 1.0 - l;
@@ -352,7 +368,7 @@ pub fn fill_ops(current: &Fill, change: FillChange) -> Option<Vec<lopdf::content
                 Space::Rgb => vec![Op::new("scn", vec![real(v), real(v), real(v)])],
                 Space::Cmyk => vec![Op::new("scn", vec![real(vals[0]), real(vals[1]), real(vals[2]), real(l)])],
                 Space::SepBlack => vec![Op::new("scn", vec![real(l)])],
-                Space::Other => return None,
+                Space::SepBlackStep | Space::Other => return None,
             })
         }
     }
@@ -438,7 +454,8 @@ mod tests {
     #[test]
     fn cs_sets_the_initial_colour_of_its_space() {
         let mut doc = Document::with_version("1.5");
-        let tint = doc.add_object(dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1 });
+        let tint = doc.add_object(dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
+            "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()], "C1" => vec![0.into(), 0.into(), 0.into(), 1.into()] });
         let icc4 = doc.add_object(lopdf::Stream::new(dictionary! { "N" => 4 }, vec![]));
         let icc1 = doc.add_object(lopdf::Stream::new(dictionary! { "N" => 1 }, vec![]));
         let sep = |colorant: &[u8]| Object::Array(vec![Object::Name(b"Separation".to_vec()), Object::Name(colorant.to_vec()), Object::Name(b"DeviceCMYK".to_vec()), tint.into()]);
@@ -478,5 +495,49 @@ mod tests {
         assert!(!after(&[("cs", name(b"Pattern"))]).is_black());
         // 4 operands in a gray space are not CMYK black
         assert!(!after(&[("sc", vec![0.into(), 0.into(), 0.into(), 1.into()])]).is_black());
+    }
+
+    /// "Valore K" moves in whole percent: 99 % is a change, only 100 % leaves black alone.
+    #[test]
+    fn k_99_percent_is_applied() {
+        let k100 = Fill { space: Space::DeviceCMYK, op: Some("k".into()), values: vec![0.0, 0.0, 0.0, 1.0], overprint: false };
+        let ops = fill_ops(&k100, FillChange::Recolor(0.99)).expect("K 99 % rewrites the black");
+        assert_eq!(ops[0].operator, "k");
+        assert!((ops[0].operands[3].as_float().unwrap() - 0.99).abs() < 1e-6);
+        assert!(fill_ops(&k100, FillChange::Recolor(1.0)).is_none());
+        let gray = fill_ops(&Fill::default(), FillChange::DeviceGray(0.99)).expect("DeviceGray at K 99 %");
+        assert!((gray[0].operands[0].as_float().unwrap() - 0.01).abs() < 1e-6);
+        assert!(fill_ops(&Fill::default(), FillChange::DeviceGray(1.0)).is_none());
+    }
+
+    /// A Black separation whose alternate is a threshold (`t ≤ 0.5 → no ink`, as some layout
+    /// programs export 1-bit art) keeps its tint: K 10 % would vanish and K 50 % stay solid in
+    /// any flow using the alternate. A linear one takes the K value.
+    #[test]
+    fn threshold_black_separation_keeps_its_tint() {
+        let mut doc = Document::with_version("1.5");
+        let step = doc.add_object(lopdf::Stream::new(
+            dictionary! { "FunctionType" => 4, "Domain" => vec![0.into(), 1.into()], "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()] },
+            b"{ 0.5 le { 0 0 0 0 } { 0 0 0 1 } ifelse }".to_vec(),
+        ));
+        let linear = dictionary! { "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()], "C1" => vec![0.into(), 0.into(), 0.into(), 1.into()], "N" => 1 };
+        let sep = |f: Object| Object::Array(vec![Object::Name(b"Separation".to_vec()), Object::Name(b"Black".to_vec()), Object::Name(b"DeviceCMYK".to_vec()), f]);
+        assert!(!crate::pdf::conform::separation_black_follows_tint(&doc, &sep(Object::Reference(step))));
+        assert!(crate::pdf::conform::separation_black_follows_tint(&doc, &sep(Object::Dictionary(linear.clone()))));
+        // stencil fills
+        let res = dictionary! { "ColorSpace" => dictionary! { "Step" => sep(Object::Reference(step)), "Lin" => sep(Object::Dictionary(linear.clone())) } };
+        assert_eq!(space_of(&doc, b"Step", Some(&res)), Space::SepBlackStep);
+        assert_eq!(space_of(&doc, b"Lin", Some(&res)), Space::SepBlack);
+        let full = |space| Fill { space, op: Some("scn".into()), values: vec![1.0], overprint: false };
+        assert!(full(Space::SepBlackStep).is_black(), "still black for the screen and DeviceGray");
+        assert!(fill_ops(&full(Space::SepBlackStep), FillChange::Recolor(0.1)).is_none());
+        assert!(fill_ops(&full(Space::SepBlack), FillChange::Recolor(0.1)).is_some());
+        assert!(fill_ops(&full(Space::SepBlackStep), FillChange::DeviceGray(1.0)).is_some());
+        // palettes over it
+        let pal = |f: Object| dictionary! { "ColorSpace" => vec![Object::Name(b"Indexed".to_vec()), sep(f), 1.into(), Object::String(vec![255, 0], StringFormat::Hexadecimal)] };
+        let mut d = pal(Object::Reference(step));
+        assert!(!recolor_indexed_black(&doc, &mut d, 0.1));
+        let mut d = pal(Object::Dictionary(linear));
+        assert!(recolor_indexed_black(&doc, &mut d, 0.1));
     }
 }

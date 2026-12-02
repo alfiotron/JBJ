@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>JBJ</title>
+<link rel="stylesheet" href="/src/splash.css">
+</head>
+<body>
+<main class="card" data-tauri-drag-region>
+  <div class="text" data-tauri-drag-region>
+    <svg class="wordmark" viewBox="0 0 372 140" role="img" aria-label="JBJ">
+      <g fill="var(--mark)" transform="translate(-10 -10) scale(.625)"><rect x="32" y="32" width="32" height="32" rx="16"/><rect x="104" y="24" width="48" height="48" rx="24"/><rect x="24" y="104" width="48" height="48" rx="12"/><rect x="104" y="104" width="48" height="48" rx="4"/><rect x="176" y="16" width="64" height="64" rx="8"/><rect x="16" y="176" width="64" height="64" rx="8"/><path d="M184 96H232A8 8 0 0 1 240 104V232A8 8 0 0 1 232 240H104A8 8 0 0 1 96 232V184A8 8 0 0 1 104 176H172A4 4 0 0 0 176 172V104A8 8 0 0 1 184 96Z"/></g>
+      <g fill="currentColor" transform="translate(164 64) scale(1.1875)"><path d="M31 0H48V52A12 12 0 0 1 36 64H12A12 12 0 0 1 0 52V34H17V44A3 3 0 0 0 20 47H28A3 3 0 0 0 31 44Z"/><path fill-rule="evenodd" transform="translate(57 0)" d="M0 0H34A12 12 0 0 1 46 12V20Q46 27 40 31.25Q50 34.5 50 44V52A12 12 0 0 1 38 64H0ZM17 13.5H26.5A3 3 0 0 1 29.5 16.5V21.5A3 3 0 0 1 26.5 24.5H17Z M17 38H30.5A3 3 0 0 1 33.5 41V47.5A3 3 0 0 1 30.5 50.5H17Z"/><path transform="translate(116 0)" d="M31 0H48V52A12 12 0 0 1 36 64H12A12 12 0 0 1 0 52V34H17V44A3 3 0 0 0 20 47H28A3 3 0 0 0 31 44Z"/></g>
+    </svg>
+    <p class="tagline" data-i18n="splash.tagline">Ricampionamento delle immagini al tratto per la stampa</p>
+    <p class="version" id="version"></p>
+    <p class="status" role="status"><span class="spinner" aria-hidden="true"></span><span data-i18n="splash.loading">Avvio in corso…</span></p>
+    <p class="copyright" data-i18n="app.copyright">© 2026 Alberto Galloni. Tutti i diritti riservati.</p>
+  </div>
+  <img class="alpaca" src="/src/assets/alpaca480.png" alt="" width="349" height="480" draggable="false">
+</main>
+<script type="module" src="/src/splash.ts"></script>
+</body>
+</html>

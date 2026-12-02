@@ -39,6 +39,79 @@ export interface Settings {
   deviceGray: boolean;
   conformanceCheck: boolean;
   debug: boolean;
+  hotFolders: HotFolder[];
+}
+
+/** A watched folder (same fields as `HotFolder` in src-tauri/src/settings.rs). */
+export interface HotFolder {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Root folder holding IN, OUT, DONE, WARNING, ERROR. */
+  path: string;
+  /** "" = the original file name. */
+  outputPrefix: string;
+  printerName: string;
+  printerX: number;
+  printerY: number;
+  enableResize: boolean;
+  enableRemoveStrips: boolean;
+  grayscale: boolean;
+  adaptiveDownscale: boolean;
+  blackLift: number;
+  algorithm: Settings["algorithm"];
+  ditherMode: Settings["ditherMode"];
+  antiAlias: number;
+  antiAliasMax: number;
+  lightenSolidBlacks: boolean;
+  blackCoverage: number;
+  blackReliefEdgeKeepPixels: number;
+  blackReliefMinSolidAreaPixels: number;
+  solidBlackThreshold: number;
+  maskBlackLevel: number;
+  rewriteBlack: boolean;
+  deviceGray: boolean;
+  conformanceCheck: boolean;
+  debug: boolean;
+}
+
+/** Subfolders JBJ keeps inside a hot folder root. */
+export const HOT_SUBFOLDERS = ["IN", "OUT", "DONE", "WARNING", "ERROR"] as const;
+export type HotSubfolder = (typeof HOT_SUBFOLDERS)[number];
+
+/** A new hot folder with the current options and printer, switched off, no folder yet
+ * (the backend gives it its id on save). */
+export function newHotFolderFromSettings(s: Settings): HotFolder {
+  const p = s.printers[s.selectedPrinter] ?? s.printers[0];
+  return {
+    id: "",
+    name: "",
+    enabled: false,
+    path: "",
+    outputPrefix: "",
+    printerName: p?.name ?? "",
+    printerX: p?.x ?? 1200,
+    printerY: p?.y ?? 1200,
+    enableResize: s.enableResize,
+    enableRemoveStrips: s.enableRemoveStrips,
+    grayscale: s.grayscale,
+    adaptiveDownscale: s.adaptiveDownscale,
+    blackLift: s.blackLift,
+    algorithm: s.algorithm,
+    ditherMode: s.ditherMode,
+    antiAlias: s.antiAlias,
+    antiAliasMax: s.antiAliasMax,
+    lightenSolidBlacks: s.lightenSolidBlacks,
+    blackCoverage: s.blackCoverage,
+    blackReliefEdgeKeepPixels: s.blackReliefEdgeKeepPixels,
+    blackReliefMinSolidAreaPixels: s.blackReliefMinSolidAreaPixels,
+    solidBlackThreshold: s.solidBlackThreshold,
+    maskBlackLevel: s.maskBlackLevel,
+    rewriteBlack: s.rewriteBlack,
+    deviceGray: s.deviceGray,
+    conformanceCheck: s.conformanceCheck,
+    debug: s.debug,
+  };
 }
 
 export const MIN_DPI = 50;
@@ -82,6 +155,7 @@ const DEFAULTS: Settings = {
   deviceGray: false,
   conformanceCheck: false,
   debug: false,
+  hotFolders: [],
 };
 const previewListeners = new Set<(s: Settings) => void>();
 function clampPreviewAntiAlias(s: Settings): Settings {
@@ -102,6 +176,14 @@ function previewStore(s: Settings): Settings {
   if (!s.outputPrefix.trim()) s.outputPrefix = DEFAULTS.outputPrefix;
   if (!s.printers.length) s.printers = DEFAULTS.printers;
   s.selectedPrinter = Math.min(Math.max(0, s.selectedPrinter), s.printers.length - 1);
+  s.hotFolders = (s.hotFolders ?? []).map((folder, i) => {
+    const path = folder.path.trim();
+    const name = folder.name.trim() || path.split(/[\\/]/).filter(Boolean).at(-1) || "";
+    return {
+      ...folder, path, name, enabled: !!path && folder.enabled,
+      id: folder.id || `hf-preview-${Date.now().toString(16)}-${i}`,
+    };
+  });
   localStorage.setItem(PREVIEW_KEY, JSON.stringify(s));
   previewListeners.forEach((cb) => cb(s));
   return s;
@@ -158,8 +240,8 @@ export function onSettingsChanged(cb: (s: Settings) => void): void {
 type Kind = "bool" | "num" | "int" | "str" | "pct";
 
 /** Shows the saved value in one field. */
-export function fillField(el: HTMLInputElement | HTMLSelectElement, s: Settings): void {
-  const key = el.dataset.key as keyof Settings;
+export function fillField<S extends Settings | HotFolder>(el: HTMLInputElement | HTMLSelectElement, s: S): void {
+  const key = el.dataset.key as keyof S;
   const kind = (el.dataset.kind ?? "str") as Kind;
   const v = s[key];
   if (kind === "bool") (el as HTMLInputElement).checked = Boolean(v);
@@ -168,7 +250,7 @@ export function fillField(el: HTMLInputElement | HTMLSelectElement, s: Settings)
   else el.value = String(v);
 }
 
-export function fillFields(root: ParentNode, s: Settings): void {
+export function fillFields<S extends Settings | HotFolder>(root: ParentNode, s: S): void {
   root.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-key]").forEach((el) => {
     if (el === document.activeElement && el.type !== "checkbox" && el.tagName !== "SELECT") return; // don't overwrite while typing
     fillField(el, s);
@@ -178,16 +260,16 @@ export function fillFields(root: ParentNode, s: Settings): void {
   root.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-off-copydot]").forEach((el) => (el.disabled = copydot));
   root.querySelectorAll<HTMLElement>("[data-copydot-only]").forEach((el) => (el.hidden = !copydot));
   // a value is dimmed while the switch that uses it is off (data-needs="<bool setting>")
-  root.querySelectorAll<HTMLInputElement>("[data-needs]").forEach((el) => (el.disabled = !s[el.dataset.needs as keyof Settings]));
+  root.querySelectorAll<HTMLInputElement>("[data-needs]").forEach((el) => (el.disabled = !s[el.dataset.needs as keyof S]));
 }
 
-export function bindFields(
+export function bindFields<S extends Settings | HotFolder = Settings>(
   root: ParentNode,
-  onPatch: (patch: Partial<Settings>, el: HTMLInputElement | HTMLSelectElement) => void,
+  onPatch: (patch: Partial<S>, el: HTMLInputElement | HTMLSelectElement) => void,
 ): void {
   root.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-key]").forEach((el) => {
     el.addEventListener("change", () => {
-      const key = el.dataset.key as keyof Settings;
+      const key = el.dataset.key as keyof S;
       const kind = (el.dataset.kind ?? "str") as Kind;
       let value: unknown;
       if (kind === "bool") value = (el as HTMLInputElement).checked;
@@ -197,7 +279,7 @@ export function bindFields(
         if (!Number.isFinite(n)) return onPatch({}, el); // invalid: caller re-renders the saved value
         value = kind === "pct" ? n / 100 : kind === "int" ? Math.max(0, Math.round(n)) : n;
       }
-      onPatch({ [key]: value } as Partial<Settings>, el);
+      onPatch({ [key]: value } as Partial<S>, el);
     });
   });
 }
@@ -207,4 +289,51 @@ export function openGuide(section?: string): Promise<unknown> {
   if (inTauri) return invoke("open_guide", { section: section ?? null });
   window.open(section ? `guide.html?section=${section}` : "guide.html", "jbj-guide");
   return Promise.resolve();
+}
+
+// ── Licence ─────────────────────────────────────────────────────────────
+export interface LicenceCompany { name: string; vat: string }
+export interface LicenceInfo {
+  id: string;
+  kind: "full" | "trial";
+  licensee: LicenceCompany;
+  alsoCovers: LicenceCompany[];
+  /** YYYY-MM-DD, Italian time, both included. */
+  validFrom: string;
+  validUntil: string;
+}
+export interface LicenceStatus {
+  state: "valid" | "expiring" | "expired" | "notYet" | "missing";
+  licence: LicenceInfo | null;
+  /** Days left (valid / expiring) or days to the start (notYet). */
+  days: number | null;
+  clockBehind: boolean;
+  /** Licence files refused: [file name, reason code]. */
+  refused: [string, string][];
+}
+
+/** In a browser preview there is no licence store: shown as valid so the UI can be tried. */
+const PREVIEW_LICENCE: LicenceStatus = {
+  state: "valid",
+  licence: { id: "JBJ-DEMO-0001", kind: "full", licensee: { name: "Tipografia Demo S.r.l.", vat: "IT01234567890" }, alsoCovers: [], validFrom: "2026-12-01", validUntil: "2027-11-30" },
+  days: 364,
+  clockBehind: false,
+  refused: [],
+};
+
+export const canProcess = (s: LicenceStatus) => s.state === "valid" || s.state === "expiring";
+
+export async function getLicenceStatus(): Promise<LicenceStatus> {
+  return inTauri ? invoke<LicenceStatus>("get_licence_status") : PREVIEW_LICENCE;
+}
+
+export function onLicenceChanged(cb: (s: LicenceStatus) => void): void {
+  if (inTauri) void listen<LicenceStatus>("licence-changed", ({ payload }) => cb(payload));
+}
+
+/** A YYYY-MM-DD licence date in the UI language ("30 novembre 2027"). */
+export function licenceDate(d: string, lang: Lang): string {
+  const [y, m, day] = d.split("-").map(Number);
+  if (!y || !m || !day) return d;
+  return new Intl.DateTimeFormat(lang === "en" ? "en-GB" : "it-IT", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(y, m - 1, day)));
 }

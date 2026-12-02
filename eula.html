@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Contratto di licenza</title>
+<link rel="stylesheet" href="/src/styles.css">
+<link rel="stylesheet" href="/src/eula.css">
+<script>if (/Mac/.test(navigator.userAgent)) document.documentElement.classList.add("mac");</script>
+</head>
+<body class="eula">
+<header class="e-head">
+  <p class="e-intro" id="intro" data-i18n="eula.intro">Per usare JBJ leggi e accetta il contratto di licenza.</p>
+  <label class="e-lang"><span class="vh" data-i18n="eula.language">Lingua del testo</span>
+    <select class="pop" id="textLang"><option value="it">Italiano</option><option value="en">English</option></select>
+  </label>
+</header>
+<main class="e-main" tabindex="-1"><article id="article"></article></main>
+<footer class="e-foot">
+  <div class="e-accept" id="acceptBox" hidden>
+    <label class="e-check"><input type="checkbox" id="chkRead"> <span data-i18n="eula.check.read">Ho letto il contratto di licenza e lo accetto.</span></label>
+    <label class="e-check"><input type="checkbox" id="chkClauses"> <span data-i18n="eula.check.clauses">Approvo specificamente le clausole 3, 4, 5, 10, 11, 12 e 13 (artt. 1341 e 1342 del Codice civile).</span></label>
+    <p class="e-error" id="error" role="alert" hidden></p>
+    <div class="e-buttons">
+      <button class="btn big" id="btnDecline" data-i18n="eula.decline">Rifiuto</button>
+      <button class="btn big primary" id="btnAccept" disabled data-i18n="eula.accept">Accetto</button>
+    </div>
+  </div>
+  <div class="e-view" id="viewBox" hidden>
+    <p class="e-status" id="acceptedText"></p>
+    <div class="e-buttons"><button class="btn big" id="btnClose" data-i18n="eula.close">Chiudi</button></div>
+  </div>
+</footer>
+<script type="module" src="/src/eula.ts"></script>
+</body>
+</html>

@@ -26,6 +26,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Licence keys present
+        shell: bash
+        # without a public key no licence verifies and the app would never process a PDF
+        run: grep -q "PublicKey {" src-tauri/src/licence_keys.rs || { echo "::error::no public key in src-tauri/src/licence_keys.rs: run tools/jbj-license keygen"; exit 1; }
       - uses: actions/setup-node@v4
         with:
           node-version: 24

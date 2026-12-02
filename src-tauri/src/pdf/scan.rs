@@ -47,7 +47,7 @@ impl ScanOptions {
             remove_outside_trim: s.enable_remove_strips,
             grayscale: s.grayscale,
             lighten_solid_blacks: s.lighten_solid_blacks && s.black_coverage < 1.0,
-            rewrite_black: s.rewrite_black && s.mask_black_level < 0.99,
+            rewrite_black: s.rewrites_black(),
             device_gray: s.device_gray,
         }
     }
@@ -1548,7 +1548,15 @@ impl<'a> PageWalker<'a> {
         // (pixels are read only when something may be done to the image: not for the
         // structural audit's walk of the saved file)
         let may_process = opts.enable_resize || opts.lighten_solid_blacks || opts.rewrite_black || opts.device_gray;
-        let mask_follows_ink = any_mask && bitmap && !should_remove && may_process && super::extract::mask_follows_ink(doc, stream, cs.as_ref()).is_some();
+        let mask_follows_ink = if any_mask && bitmap && !should_remove && may_process {
+            match super::extract::mask_follows_ink(doc, stream, cs.as_ref()) {
+                Ok(m) => m.is_some(),
+                Err(super::extract::ExtractError::Unsupported(_)) => false,
+                Err(e) => return Err(format!("image /{local}: {e}")),
+            }
+        } else {
+            false
+        };
         let has_mask = any_mask && !mask_follows_ink;
         let has_smask_matte = dict
             .get(b"SMask")

@@ -13,6 +13,8 @@ pub struct Log {
     file: Mutex<Option<File>>,
     pub path: Option<PathBuf>,
     pub verbose: bool,
+    /// Lines of this job alone (hot folders: copied into the `.log` next to a WARNING / ERROR PDF).
+    captured: Option<Mutex<Vec<String>>>,
 }
 
 impl Log {
@@ -27,16 +29,29 @@ impl Log {
             OpenOptions::new().create(true).append(true).open(p).ok()
         });
         let path = if file.is_some() { path } else { None };
-        Self { file: Mutex::new(file), path, verbose }
+        Self { file: Mutex::new(file), path, verbose, captured: None }
+    }
+
+    /// As [`Log::open`], also keeping this job's lines in memory ([`Log::take_lines`]).
+    pub fn open_capturing(dir: Option<&Path>, verbose: bool) -> Self {
+        Self { captured: Some(Mutex::new(Vec::new())), ..Self::open(dir, verbose) }
     }
 
     pub fn none() -> Self {
-        Self { file: Mutex::new(None), path: None, verbose: false }
+        Self { file: Mutex::new(None), path: None, verbose: false, captured: None }
+    }
+
+    /// The lines captured so far (with their time stamps), emptying the buffer.
+    pub fn take_lines(&self) -> Vec<String> {
+        self.captured.as_ref().map(|c| std::mem::take(&mut *c.lock().unwrap_or_else(|p| p.into_inner()))).unwrap_or_default()
     }
 
     pub fn line(&self, msg: &str) {
         let stamp = chrono_like_now();
         let text = format!("{stamp}  {msg}\n");
+        if let Some(c) = &self.captured {
+            c.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{stamp}  {msg}"));
+        }
         if let Some(f) = self.file.lock().unwrap().as_mut() {
             let _ = f.write_all(text.as_bytes());
         }
@@ -51,6 +66,11 @@ impl Log {
             self.line(msg);
         }
     }
+}
+
+/// The current local time as the log writes it ("2026-11-27 22:40:05 +01:00").
+pub fn now_stamp() -> String {
+    chrono_like_now()
 }
 
 /// "2026-11-27 22:40:05 +01:00" in local system time without extra dependencies (falls back to UTC).
@@ -167,5 +187,18 @@ mod tests {
         let now = chrono_like_now();
         assert!(now.len() >= 23, "unexpected timestamp: {now}");
         assert!(now.contains(':') && (now.ends_with("UTC") || now.contains('+') || now[19..].contains('-')));
+    }
+
+    #[test]
+    fn capturing_log_keeps_the_job_lines() {
+        let log = Log::open_capturing(None, false);
+        log.line("first");
+        log.detail("hidden without Debug");
+        log.line("second");
+        let lines = log.take_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("  first") && lines[1].ends_with("  second"));
+        assert!(log.take_lines().is_empty(), "the buffer is emptied");
+        assert!(Log::open(None, false).take_lines().is_empty());
     }
 }

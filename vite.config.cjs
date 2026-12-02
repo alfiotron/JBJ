@@ -23,6 +23,8 @@ const config = {
         main: resolve(__dirname, "index.html"),
         settings: resolve(__dirname, "settings.html"),
         guide: resolve(__dirname, "guide.html"),
+        splash: resolve(__dirname, "splash.html"),
+        eula: resolve(__dirname, "eula.html"),
       },
     },
   },

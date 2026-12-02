@@ -86,7 +86,7 @@ fn one_page(path: &std::path::Path, doc: &mut Document, content: &str, xobjects:
 
 fn run_job(label: &str, input: &std::path::Path, s: &Settings) -> (Summary, Document) {
     let output = tmp(&format!("Processed_{label}.pdf"));
-    let sum = run(JobInput { input: input.to_path_buf(), output: output.clone(), settings: s }, &AtomicBool::new(false), &Log::none(), &|_| {})
+    let sum = run(JobInput { input: input.to_path_buf(), output: output.clone(), settings: s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {})
         .unwrap_or_else(|e| panic!("{label}: job refused: {e}"));
     (sum, load(&output).unwrap())
 }

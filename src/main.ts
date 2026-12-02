@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { message, open, save } from "@tauri-apps/plugin-dialog";
 import { analyze, scanSignature, toProcess, type Analysis, type PlacedImage } from "./analysis";
+import { initHotFolders, type HotHistoryEntry } from "./hotfolders";
 import { applyI18n, fmt, fmtDpi, lang, setLang, t } from "./i18n";
 import {
   bindFields,
@@ -15,6 +16,11 @@ import {
   onSettingsChanged,
   saveSettings,
   type Settings,
+  canProcess,
+  getLicenceStatus,
+  licenceDate,
+  onLicenceChanged,
+  type LicenceStatus,
 } from "./settings-api";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -40,8 +46,12 @@ const SCAN_END = 20;
 /** Rows shown in the image details table. */
 const MAX_ROWS = 400;
 
+function phasesFor(conformance: boolean): readonly Phase[] {
+  return conformance ? VERIFY_PHASES : BASE_PHASES;
+}
+
 function activePhases(): readonly Phase[] {
-  return settings?.conformanceCheck ? VERIFY_PHASES : BASE_PHASES;
+  return phasesFor(!!settings?.conformanceCheck);
 }
 
 let settings: Settings;
@@ -172,6 +182,8 @@ interface JobSummary {
   blackLevelPercent: number;
   hasSignature: boolean;
   verifiedPages: number;
+  presencePages: number;
+  presenceUnverifiedPages: number[];
 }
 interface SettingsIssue {
   unreadable: boolean;
@@ -188,10 +200,13 @@ function phaseIndex(): number {
 }
 
 function timeLeft(): string {
-  const elapsed = (performance.now() - startedAt) / 1000;
-  const run = progress - SCAN_END;
-  if (run < 3 || elapsed < 2) return "";
-  const left = Math.max(1, Math.round((elapsed / run) * (100 - progress)));
+  return estimateTime((performance.now() - startedAt) / 1000, progress);
+}
+
+function estimateTime(elapsed: number, percent: number): string {
+  const run = percent - SCAN_END;
+  if (run < 3 || elapsed < 2 || percent >= 100) return "";
+  const left = Math.max(1, Math.round((elapsed / run) * (100 - percent)));
   const text = left < 60 ? t("time.sec", { s: left }) : t("time.min", { m: Math.floor(left / 60), s: left % 60 });
   return t("prog.left", { time: text });
 }
@@ -208,7 +223,7 @@ function tooLargeText(detail: string): string {
   return m ? t("err.job.tooLargePage", { page: fmt(Number(m[1])) }) : t("err.job.tooLarge");
 }
 
-function jobErrorText(e: string): string {
+export function jobErrorText(e: string): string {
   const colon = e.indexOf(":");
   const code = colon >= 0 ? e.slice(0, colon) : e;
   const detail = colon >= 0 ? e.slice(colon + 1).trim() : "";
@@ -230,12 +245,12 @@ function jobErrorText(e: string): string {
     const pageNum = Number(detail.split(":")[0].trim());
     return Number.isFinite(pageNum) && pageNum > 0 ? t("err.job.structure", { page: fmt(pageNum) }) : t("err.job.structureFile");
   }
-  if (code === "conformanceOverlay" || code === "conformanceImage" || code === "conformanceRemoval") {
+  if (code === "conformanceOverlay" || code === "conformanceImage" || code === "conformanceRemoval" || code === "presence") {
     const pageRaw = detail.split(":")[0].trim();
     const pageNum = Number(pageRaw);
     return t(`err.job.${code}`, { page: Number.isFinite(pageNum) && pageNum > 0 ? fmt(pageNum) : pageRaw });
   }
-  const known = ["encrypted", "noPages", "open", "image", "rewrite", "write", "sameFile", "conformanceInternal", "busy"];
+  const known = ["encrypted", "noPages", "open", "image", "rewrite", "write", "sameFile", "conformanceInternal", "presenceInternal", "busy"];
   return known.includes(code) ? t(`err.job.${code}`) : t("err.job.other");
 }
 
@@ -272,10 +287,24 @@ function untouchedNote(pages: number[] | undefined): string {
   return t(pages.length === 1 ? "prog.note.untouched1" : "prog.note.untouched", { pages: list });
 }
 
+function unverifiedNote(pages: number[] | undefined): string {
+  if (!pages?.length) return "";
+  const list = pages.slice(0, 12).map((p) => fmt(p)).join(", ") + (pages.length > 12 ? "…" : "");
+  return t(pages.length === 1 ? "prog.note.unverified1" : "prog.note.unverified", { pages: list });
+}
+
 function unreadableNote(pages: number[] | undefined): string {
   if (!pages?.length) return "";
   const list = pages.slice(0, 8).map((p) => fmt(p)).join(", ") + (pages.length > 8 ? "…" : "");
   return t(pages.length === 1 ? "prog.note.unreadable1" : "prog.note.unreadable", { pages: list });
+}
+
+function hotHistoryNotes(notes: HotHistoryEntry["notes"]): string[] {
+  return [
+    untouchedNote(notes.untouchedPages), unreadableNote(notes.unreadablePages), unverifiedNote(notes.unverifiedPages),
+    notes.leftUnsupported ? t("prog.note.unsupported", { n: fmt(notes.leftUnsupported) }) : "",
+    inlineNote(notes.inlineImages), specialNote(notes.specialBitmaps),
+  ];
 }
 
 function overprintNote(n: number | undefined): string {
@@ -343,7 +372,7 @@ let jobId = 0;
 let jobSeq = Date.now();
 
 async function start() {
-  if (!doc?.analysis || status === "running" || status === "analyzing" || !hasWork() || starting) return;
+  if (hotFolders.isOpen() || hotFolders.isManualBlocked() || !licenceOk() || !doc?.analysis || status === "running" || status === "analyzing" || !hasWork() || starting) return;
   const startDoc = doc;
   starting = true;
   let out: string | null;
@@ -362,7 +391,8 @@ async function start() {
   }
   if (!out || doc !== startDoc) return;
   // the dialogs above are awaited: the state may have changed meanwhile
-  if ((status as Status) === "running" || !startDoc.analysis) return;
+  if ((status as Status) === "running" || !startDoc.analysis || hotFolders.isOpen() || hotFolders.isManualBlocked()) return;
+  const previous = { status, summary, jobError, progress, job, resampleTotal };
   jobId = ++jobSeq;
   status = "running";
   stopping = false;
@@ -384,6 +414,13 @@ async function start() {
     const msg = String(e);
     if (msg === "cancelled") {
       status = "stopped";
+    } else if (msg.split(":")[0] === "hotBusy") {
+      ({ status, summary, jobError, progress, job, resampleTotal } = previous);
+      hotFolders.onManualBusy();
+    } else if (msg.startsWith("licence")) {
+      // the licence ended while the window was open: nothing was processed
+      ({ status, summary, jobError, progress, job, resampleTotal } = previous);
+      void refreshLicence();
     } else {
       status = "failed";
       jobError = msg;
@@ -447,6 +484,8 @@ function simulate() {
         blackLevelPercent: Math.round(settings.maskBlackLevel * 100),
         hasSignature: doc!.analysis!.scan.hasSignature,
         verifiedPages: withVerify ? Math.max(0, pages - doc!.analysis!.scan.untouchedPages.length - doc!.analysis!.scan.unreadablePages.length) : 0,
+        presencePages: withVerify ? 0 : todo > 0 ? Math.min(pages, todo) : 0,
+        presenceUnverifiedPages: [],
       };
     }
     render();
@@ -510,6 +549,11 @@ const ICON_DONE = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy
 const ICON_NOW = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 1-6.5 6.5"/></svg>';
 const ICON_TODO = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/></svg>';
 
+function phaseRow(phase: string, state: "" | "done" | "now", extra: string): string {
+  const icon = state === "done" ? ICON_DONE : state === "now" ? ICON_NOW : ICON_TODO;
+  return `<li class="${state}"${state === "now" ? ' aria-current="step"' : ""}>${icon}<span>${t(`phase.${phase}`)}</span><small>${extra}</small></li>`;
+}
+
 function esc(s: string): string {
   return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 }
@@ -517,11 +561,48 @@ function esc(s: string): string {
 let startupIssue: { text: string; title: string } | null = null;
 let transientBanner = false;
 
-/** Shows a sticky startup warning (if any) when no transient save/dialog error is active. */
+// ── Licence ─────────────────────────────────────────────────────────────
+let licence: LicenceStatus | null = null;
+const licenceOk = () => !licence || canProcess(licence);
+
+/** The licence line of the banner (null when there is nothing to say). */
+function licenceBanner(s: LicenceStatus): { text: string; error: boolean } | null {
+  const l = s.licence;
+  const until = l ? licenceDate(l.validUntil, lang()) : "";
+  const days = (n: number) => t(n === 1 ? "lic.day" : "lic.days", { n: String(n) });
+  switch (s.state) {
+    case "missing": return { text: t("lic.banner.missing"), error: true };
+    case "expired": return { text: t("lic.banner.expired", { date: until }), error: true };
+    case "notYet": return { text: t("lic.banner.notYet", { date: l ? licenceDate(l.validFrom, lang()) : "" }), error: true };
+    case "expiring": return { text: (s.days ?? 0) <= 1 ? t("lic.banner.today", { date: until }) : t("lic.banner.expiring", { date: until, days: days(s.days ?? 0) }), error: false };
+    default: return l?.kind === "trial" ? { text: t("lic.banner.trial", { date: until }), error: false } : null;
+  }
+}
+
+async function refreshLicence() {
+  if (!inTauri) return;
+  try {
+    licence = await getLicenceStatus();
+  } catch {
+    return;
+  }
+  renderBanner();
+  render();
+}
+
+/** Shows a sticky startup warning (if any) when no transient save/dialog error is active;
+ * otherwise the licence notice (click: Settings › Licence). */
 function renderBanner() {
   const banner = $("banner");
   if (transientBanner) return;
-  if (startupIssue) {
+  const lic = !startupIssue && licence ? licenceBanner(licence) : null;
+  banner.dataset.kind = lic ? "licence" : "";
+  if (lic) {
+    banner.hidden = false;
+    banner.classList.toggle("error", lic.error);
+    banner.textContent = lic.text;
+    banner.title = t("lic.banner.open");
+  } else if (startupIssue) {
     banner.hidden = false;
     banner.classList.add("error");
     banner.textContent = startupIssue.text;
@@ -535,13 +616,18 @@ function renderBanner() {
 }
 
 function renderSidebar() {
+  // one row: each printer with its resolution, then "Manage Printers…" after a separator
+  // (the pop-up button pattern of macOS: the editing command at the end of the menu)
   const sel = $<HTMLSelectElement>("printer");
   sel.innerHTML = "";
-  for (const p of settings.printers) sel.add(new Option(p.name));
-  sel.selectedIndex = settings.selectedPrinter;
+  const dpi = (x: number, y: number) => (x === y ? `${fmtDpi(x)} dpi` : `${fmtDpi(x)} × ${fmtDpi(y)} dpi`);
+  settings.printers.forEach((p, i) => sel.add(new Option(`${p.name} · ${dpi(p.x, p.y)}`, String(i))));
+  sel.append(document.createElement("hr"));
+  sel.add(new Option(t("side.managePrinters"), "manage"));
+  sel.value = String(settings.selectedPrinter);
   const p = settings.printers[settings.selectedPrinter];
-  $("printerDpi").textContent = p ? `${fmtDpi(p.x)} × ${fmtDpi(p.y)} dpi` : "";
-  fillFields(document, settings);
+  sel.title = p ? `${p.name} · ${fmtDpi(p.x)} × ${fmtDpi(p.y)} dpi` : "";
+  fillFields($("manualSide"), settings);
   renderBanner();
 }
 
@@ -639,15 +725,12 @@ function render() {
   const completedResample = summary ? Math.max(summary.resampled, resampleTotal - runtimeUnsupported) : resampleTotal;
   const done = job.phase === "resample" ? job.done : cur > 2 || status === "done" ? completedResample : 0;
   const resampleTarget = status === "done" ? completedResample : (running || status === "stopped" || status === "failed") && cur >= 2 ? resampleTotal : todo;
-  const canStart = !!a && !running && !analyzing && hasWork();
   const canStop = running && !stopping;
   const canOpen = !running;
-  const canSaveAs = !!doc && !running;
+
+  renderManualControls();
 
   // toolbar
-  $("docTitle").textContent = doc?.name ?? "JBJ";
-  $("docStatus").textContent = t(`status.${status}`);
-  $<HTMLButtonElement>("btnStart").disabled = !canStart;
   $<HTMLButtonElement>("btnStop").disabled = !canStop;
   $<HTMLButtonElement>("btnReveal").disabled = !(status === "done" && summary?.output);
   $<HTMLButtonElement>("btnOpen").disabled = !canOpen;
@@ -658,7 +741,7 @@ function render() {
   $("btnChange").hidden = !doc;
   $<HTMLButtonElement>("btnChange").disabled = running;
   // the options of a running job are fixed: the sidebar is locked until it ends
-  const side = document.querySelector<HTMLElement>("aside .side")!;
+  const side = $("manualSide");
   side.inert = running;
   side.classList.toggle("locked", running);
   side.title = running ? t("side.locked") : "";
@@ -699,6 +782,7 @@ function render() {
   ($("progBar").firstElementChild as HTMLElement).style.width = `${progress}%`;
   $("progBar").setAttribute("aria-valuenow", String(pct));
   let title = t("prog.idle");
+  let pagesWarning = false;
   let left = "";
   let right = "";
   if (analyzing) {
@@ -714,16 +798,17 @@ function render() {
           : "";
     right = timeLeft();
   } else if (status === "done" && summary) {
-    title = t("status.done");
+    // pages left as they were come first, and change the title: the operator must see them
+    const pageNotes = [untouchedNote(summary.untouchedPages), unreadableNote(summary.unreadablePages), unverifiedNote(summary.presenceUnverifiedPages)].filter(Boolean);
+    pagesWarning = pageNotes.length > 0;
+    title = t(pagesWarning ? "status.doneWarn" : "status.done");
     left = t("prog.done.real", { images: fmt(summary.resampled), removed: fmt(summary.removed), size: fmt(summary.outputSize / 1_048_576, 1), s: fmt(summary.seconds, 1) });
-    const notes: string[] = [];
+    const notes: string[] = [...pageNotes];
     if (summary.verifiedPages > 0) {
       notes.push(t(summary.verifiedPages === 1 ? "prog.note.verified1" : "prog.note.verified", { n: fmt(summary.verifiedPages) }));
+    } else if (summary.presencePages > 0) {
+      notes.push(t(summary.presencePages === 1 ? "prog.note.present1" : "prog.note.present", { n: fmt(summary.presencePages) }));
     }
-    const untouched = untouchedNote(summary.untouchedPages);
-    if (untouched) notes.push(untouched);
-    const unreadable = unreadableNote(summary.unreadablePages);
-    if (unreadable) notes.push(unreadable);
     const untouchedUnsupported = a ? a.scan.images.filter((i) => i.pageUntouched && i.unsupported).length : 0;
     const extraUnsupported = Math.max(0, summary.leftUnsupported - untouchedUnsupported);
     if (extraUnsupported > 0) notes.push(t("prog.note.unsupported", { n: fmt(extraUnsupported) }));
@@ -760,6 +845,8 @@ function render() {
   $("progLeft").classList.toggle("error", status === "failed" || !!doc?.error);
   $("progLeft").textContent = left;
   $("progRight").textContent = right;
+  $("progRight").classList.toggle("warn", pagesWarning);
+  $("progTitle").classList.toggle("warn", pagesWarning);
 
   // phases
   const info: Partial<Record<Phase, string>> = a
@@ -772,17 +859,14 @@ function render() {
     : {};
   $("phases").innerHTML = activePhases()
     .map((ph, i) => {
-      let cls = "";
-      let icon = ICON_TODO;
+      let cls: "" | "done" | "now" = "";
       let extra = "";
       const scanPhase = i < 2;
       if ((scanPhase && a && !running) || status === "done" || ((running || status === "stopped" || status === "failed") && i < cur)) {
         cls = "done";
-        icon = ICON_DONE;
         extra = info[ph] ?? "";
       } else if ((analyzing && i === (scanPage >= scanTotal && scanTotal > 0 ? 1 : 0)) || (running && i === cur)) {
         cls = "now";
-        icon = ICON_NOW;
         extra =
           ph === "resample"
             ? (info[ph] ?? "")
@@ -792,12 +876,22 @@ function render() {
                 ? t("prog.analyzing", { n: fmt(job.done), total: fmt(job.total) })
                 : "";
       }
-      return `<li class="${cls}">${icon}<span>${t(`phase.${ph}`)}</span><small>${extra}</small></li>`;
+      return phaseRow(ph, cls, extra);
     })
     .join("");
 
   renderPlan();
-  syncMenuState(canOpen, canSaveAs, canStart, canStop);
+}
+
+function renderManualControls() {
+  const running = status === "running";
+  const hot = hotFolders.isOpen();
+  const canStart = !!doc?.analysis && !running && status !== "analyzing" && hasWork() && !hotFolders.isManualBlocked() && licenceOk();
+  $("docTitle").textContent = hot ? "JBJ" : doc?.name ?? "JBJ";
+  $("docStatus").textContent = hot ? "" : t(`status.${status}`);
+  $("docStatus").hidden = hot;
+  $<HTMLButtonElement>("btnStart").disabled = !canStart;
+  syncMenuState(!hot && !running, !hot && !!doc && !running, !hot && canStart, running && !stopping);
 }
 
 // ── Wiring ──────────────────────────────────────────────────────────────
@@ -806,18 +900,22 @@ function shortcutLabel() {
 }
 
 $("btnOpen").addEventListener("click", openPdf);
-$("btnHelp").addEventListener("click", () => void openGuide().catch(() => showBannerError("err.guide")));
+$("btnHelp").addEventListener("click", () => void openGuide(hotFolders.isOpen() ? "8-hot-folder" : undefined).catch(() => showBannerError("err.guide")));
 $("btnChange").addEventListener("click", () => void saveAs());
 $("btnStart").addEventListener("click", () => void start());
 $("btnStop").addEventListener("click", stop);
 $("btnReveal").addEventListener("click", () => reveal(summary?.output));
-$("managePrinters").addEventListener("click", () => openSettings("printers"));
 $("openSettingsBlacks").addEventListener("click", () => openSettings("blacks"));
-$("printer").addEventListener("change", () =>
-  void saveSettings({ selectedPrinter: $<HTMLSelectElement>("printer").selectedIndex }).catch(showSaveError),
-);
+$("printer").addEventListener("change", () => {
+  const sel = $<HTMLSelectElement>("printer");
+  if (sel.value === "manage") {
+    sel.value = String(settings.selectedPrinter); // a command, not a choice: the selection stays
+    return openSettings("printers");
+  }
+  void saveSettings({ selectedPrinter: Number(sel.value) }).catch(showSaveError);
+});
 // Sidebar switches and menus save at once; the saved (validated) value comes back via onSettingsChanged.
-bindFields(document.querySelector("aside")!, (patch, el) => {
+bindFields($("manualSide"), (patch, el) => {
   if (Object.keys(patch).length) void saveSettings(patch).then((saved) => fillField(el, saved)).catch(showSaveError);
   else fillField(el, settings);
 });
@@ -846,8 +944,10 @@ function showBannerError(key: string) {
 async function applySettings(next: Settings) {
   settings = next;
   const l = await effectiveLanguage(next);
+  if (settings !== next) return;
   if (l !== lang()) setLang(l);
   renderSidebar();
+  hotFolders.updateSettings(next);
   // Printer or processing options changed: the decisions must be made again.
   const changed = scanSignature(next) !== lastSignature;
   if (doc && changed && (status === "analyzing" || status === "ready" || status === "done" || status === "stopped" || status === "failed")) {
@@ -856,6 +956,18 @@ async function applySettings(next: Settings) {
     render();
   }
 }
+const hotFolders = initHotFolders({
+  onStateChange: renderManualControls,
+  showError: showBannerError,
+  jobErrorText,
+  historyNotes: hotHistoryNotes,
+  phases: phasesFor,
+  phaseRow,
+  estimateTime,
+  reveal,
+  esc,
+});
+
 onSettingsChanged((s) => void applySettings(s));
 
 if (inTauri) {
@@ -865,21 +977,40 @@ if (inTauri) {
     else if (payload === "save_as") void saveAs();
     else if (payload === "start") void start();
     else if (payload === "stop") stop();
+    else if (payload === "view_hotfolders") hotFolders.show();
   });
   void listen<string>("open-recent", ({ payload }) => {
     if (payload) setDoc(payload);
+  });
+  onLicenceChanged((s) => {
+    licence = s;
+    renderBanner();
+    render();
+  });
+  // the licence can end while JBJ is open: look again every minute and when the window is back
+  window.setInterval(() => void refreshLicence(), 60_000);
+  window.addEventListener("focus", () => void refreshLicence());
+  $("banner").addEventListener("click", () => {
+    if ($("banner").dataset.kind === "licence") openSettings("licence");
   });
 
   // Drag and drop a PDF onto the window
   void getCurrentWebview().onDragDropEvent((event) => {
     const content = $("content");
     const p = event.payload;
-    if (p.type === "enter" || p.type === "over") content.classList.toggle("dragging", status !== "running");
+    if (p.type === "enter" || p.type === "over") content.classList.toggle("dragging", !hotFolders.isOpen() && status !== "running");
     else if (p.type === "leave") content.classList.remove("dragging");
     else if (p.type === "drop") {
       content.classList.remove("dragging");
+      const lic = p.paths.find((x) => x.toLowerCase().endsWith(".jbjlic"));
+      if (lic) {
+        void invoke<LicenceStatus>("install_licence_file", { path: lic })
+          .then(() => openSettings("licence"))
+          .catch(() => showBannerError("lic.banner.installFailed"));
+        return;
+      }
       const pdf = p.paths.find((x) => x.toLowerCase().endsWith(".pdf"));
-      if (pdf) setDoc(pdf);
+      if (pdf && !hotFolders.isOpen()) setDoc(pdf);
     }
   });
 }
@@ -891,6 +1022,8 @@ if (!document.documentElement.classList.contains("mac")) {
 }
 applyI18n();
 shortcutLabel();
+hotFolders.start();
+void refreshLicence();
 void loadSettings()
   .then((s) => {
     lastSignature = scanSignature(s);
@@ -911,4 +1044,9 @@ void loadSettings()
       renderBanner();
     }, { once: true });
   })
-  .catch(() => {});
+  .catch(() => {})
+  // the window starts hidden behind the startup window and is shown once its content is in
+  // place (a timer, not requestAnimationFrame: a hidden webview may not draw frames)
+  .finally(() => setTimeout(() => {
+    if (inTauri) void invoke("app_ready").catch(() => {});
+  }, 0));

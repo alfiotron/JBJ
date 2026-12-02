@@ -47,7 +47,12 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "window" => if en { "Window" } else { "Finestra" },
         "help" => if en { "Help" } else { "Aiuto" },
         "help_item" => if en { "JBJ Help" } else { "Guida di JBJ" },
+        "eula" => if en { "Licence Agreement…" } else { "Contratto di licenza…" },
+        "licence" => if en { "Licence…" } else { "Licenza…" },
+        "eula_title" => if en { "Licence Agreement" } else { "Contratto di licenza" },
         "guide_title" => if en { "JBJ Help" } else { "Guida di JBJ" },
+        "show_main" => if en { "Show JBJ" } else { "Mostra JBJ" },
+        "hotfolders" => "Hot Folder…",
         _ => "",
     }
 }
@@ -95,6 +100,7 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
         Some(AboutMetadata {
             name: Some("JBJ".into()),
             version: Some(env!("CARGO_PKG_VERSION").into()),
+            copyright: Some(crate::COPYRIGHT.into()),
             ..Default::default()
         }),
     )?;
@@ -108,6 +114,7 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
             &about,
             &sep()?,
             &settings_item,
+            &MenuItem::with_id(app, "licence", t("licence"), true, None::<&str>)?,
             &sep()?,
             &PredefinedMenuItem::services(app, None)?,
             &sep()?,
@@ -115,7 +122,9 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
             &PredefinedMenuItem::hide_others(app, None)?,
             &PredefinedMenuItem::show_all(app, None)?,
             &sep()?,
-            &PredefinedMenuItem::quit(app, Some(t("quit")))?,
+            // explicit item (not the predefined one): Quit is told apart from closing the window,
+            // which with hot folders active only hides JBJ
+            &MenuItem::with_id(app, "quit", t("quit"), true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
 
@@ -141,6 +150,8 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
             &sep()?,
             &MenuItem::with_id(app, "start", t("start"), flags.can_start, Some("CmdOrCtrl+R"))?,
             &MenuItem::with_id(app, "stop", t("stop"), flags.can_stop, Some("CmdOrCtrl+."))?,
+            &sep()?,
+            &MenuItem::with_id(app, "view_hotfolders", t("hotfolders"), true, None::<&str>)?,
             &sep()?,
             &PredefinedMenuItem::close_window(app, None)?,
         ],
@@ -178,6 +189,8 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
             &PredefinedMenuItem::maximize(app, None)?,
             &sep()?,
             &PredefinedMenuItem::fullscreen(app, None)?,
+            &sep()?,
+            &MenuItem::with_id(app, "show_main", t("show_main"), true, None::<&str>)?,
         ],
     )?;
 
@@ -185,7 +198,11 @@ pub fn build_with_state<R: Runtime>(app: &AppHandle<R>, settings: &Settings, fla
         app,
         t("help"),
         true,
-        &[&MenuItem::with_id(app, "help", t("help_item"), true, Some(HELP_KEY))?],
+        &[
+            &MenuItem::with_id(app, "help", t("help_item"), true, Some(HELP_KEY))?,
+            &sep()?,
+            &MenuItem::with_id(app, "eula", t("eula"), true, None::<&str>)?,
+        ],
     )?;
 
     Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &printer_menu, &window_menu, &help_menu])

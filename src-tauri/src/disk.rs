@@ -1,4 +1,4 @@
-//! Disk helpers for the output: free space on its volume and a free numbered name.
+//! Disk helpers for the output: free space on its volume, free numbered names, safe moves.
 
 use std::path::{Path, PathBuf};
 
@@ -46,9 +46,94 @@ pub fn free_output_path(path: &Path) -> PathBuf {
         .expect("a free name")
 }
 
+/// The first stem free in `dir` for every extension in `exts` together: `stem`, `stem (2)`,
+/// `stem (3)`… so that `Libro (2).pdf` and `Libro (2).log` (and `Libro (2)_jbj_debug`) always
+/// share their number and never overwrite anything. An extension is written with its dot
+/// (".pdf") or as a suffix ("_jbj_debug").
+pub fn free_paired_stem(dir: &Path, stem: &str, exts: &[&str]) -> String {
+    let taken = |s: &str| exts.iter().any(|e| dir.join(format!("{s}{e}")).exists());
+    if !taken(stem) {
+        return stem.to_string();
+    }
+    (2u32..).map(|n| format!("{stem} ({n})")).find(|s| !taken(s)).expect("a free name")
+}
+
+/// Moves a file: an atomic rename when possible, else (another volume) copy, `sync_all` and
+/// remove the source. The destination must not exist: never overwritten.
+pub fn move_file_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", dst.display())));
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if src.exists() && !dst.exists() && cross_device(&e) => {
+            let mut from = std::fs::File::open(src)?;
+            let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+            let copied = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+            if let Err(e) = copied {
+                drop(to);
+                let _ = std::fs::remove_file(dst);
+                return Err(e);
+            }
+            std::fs::remove_file(src)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A rename that failed because source and destination are on different volumes.
+fn cross_device(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_stem_keeps_pdf_and_log_numbers_together() {
+        let dir = std::env::temp_dir().join(format!("jbj-paired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exts = [".pdf", ".log", "_jbj_debug"];
+        assert_eq!(free_paired_stem(&dir, "Libro", &exts), "Libro");
+        std::fs::write(dir.join("Libro.pdf"), b"x").unwrap();
+        assert_eq!(free_paired_stem(&dir, "Libro", &exts), "Libro (2)");
+        // only the log of number 2 exists: number 2 is taken for both
+        std::fs::write(dir.join("Libro (2).log"), b"x").unwrap();
+        assert_eq!(free_paired_stem(&dir, "Libro", &exts), "Libro (3)");
+        std::fs::create_dir_all(dir.join("Libro (3)_jbj_debug")).unwrap();
+        assert_eq!(free_paired_stem(&dir, "Libro", &exts), "Libro (4)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("jbj-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.pdf"), dir.join("b.pdf"));
+        std::fs::write(&a, b"one").unwrap();
+        move_file_safe(&a, &b).unwrap();
+        assert!(!a.exists() && std::fs::read(&b).unwrap() == b"one");
+        std::fs::write(&a, b"two").unwrap();
+        assert!(move_file_safe(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"one");
+        assert!(a.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn numbers_the_name_when_taken() {
