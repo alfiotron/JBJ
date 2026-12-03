@@ -45,8 +45,9 @@ function render() {
 
 async function init() {
   let l = lang();
+  // the saved language (in a browser preview too: the guide's screenshots)
+  try { l = await effectiveLanguage(await loadSettings()); } catch { /* system language */ }
   if (inTauri) {
-    try { l = await effectiveLanguage(await loadSettings()); } catch { /* system language */ }
     try { status = await invoke<EulaStatus>("get_eula_status"); } catch { /* ask */ }
   }
   setLang(l);

@@ -84,6 +84,13 @@ fn get_licence_status(app: AppHandle) -> licence::LicenceStatus {
     licence_store(&app).status()
 }
 
+/// This computer's code (Settings › Licence), read off the main thread: it asks the system.
+#[tauri::command]
+async fn get_machine_code(app: AppHandle) -> Option<String> {
+    let store = licence_store(&app);
+    tauri::async_runtime::spawn_blocking(move || store.machine_code()).await.ok().flatten()
+}
+
 /// After a licence is installed: the hot folders look again at once, every window and the
 /// status icon follow.
 fn licence_changed(app: &AppHandle) -> licence::LicenceStatus {
@@ -100,7 +107,15 @@ fn licence_changed(app: &AppHandle) -> licence::LicenceStatus {
 #[tauri::command]
 async fn install_licence_text(app: AppHandle, text: String) -> Result<licence::LicenceStatus, String> {
     let info = licence_store(&app).install(&text)?;
-    log::Log::open(log_dir(&app).as_deref(), false).line(&format!("licence {} installed: {} {}, {} to {}", info.id, info.licensee.name, info.licensee.vat, info.valid_from, info.valid_until));
+    log::Log::open(log_dir(&app).as_deref(), false).line(&format!(
+        "licence {} ({}) installed: {} {}, from {} to {}",
+        info.id,
+        info.kind,
+        info.licensee.name,
+        info.licensee.vat,
+        info.valid_from,
+        info.valid_until.as_deref().unwrap_or("no end")
+    ));
     Ok(licence_changed(&app))
 }
 
@@ -856,6 +871,7 @@ pub fn run() {
             app_ready,
             get_eula_status,
             get_licence_status,
+            get_machine_code,
             install_licence_text,
             install_licence_file,
             accept_eula,

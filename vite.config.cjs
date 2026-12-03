@@ -18,6 +18,10 @@ const config = {
   },
   build: {
     target: "es2022",
+    // the guide window bundles both guides and both third-party licence notices as text
+    // (~730 kB, src/guide.ts): read from disk inside the app, never downloaded, so the default
+    // 500 kB warning is meaningless for it. Every other chunk is under 60 kB.
+    chunkSizeWarningLimit: 1000,
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),

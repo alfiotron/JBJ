@@ -6,7 +6,7 @@
 // sandboxed run), it shows JBJ.app in the Finder instead.
 // On Windows/Linux it falls back to development mode.
 import { spawnSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, readFileSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, readFileSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -44,6 +44,12 @@ if (process.platform !== "darwin") {
   const copied = spawnSync("ditto", [app, join(stage, "JBJ.app")], { stdio: "inherit" });
   if (copied.status !== 0) showApp(app, "The app is built but could not be copied for the DMG.");
   symlinkSync("/Applications", join(stage, "Applications"));
+  // the printable user guides travel with the installer (npm run guide:pdf makes them)
+  for (const [file, name] of [["Guida_utente_JBJ.pdf", "JBJ - Guida utente.pdf"], ["JBJ_User_Guide.pdf", "JBJ - User guide.pdf"]]) {
+    const pdf = join(root, "docs", file);
+    if (existsSync(pdf)) copyFileSync(pdf, join(stage, name));
+    else console.warn(`warning: docs/${file} missing (npm run guide:pdf): not in the DMG`);
+  }
   console.log("Making the DMG…");
   const made = spawnSync("hdiutil", ["create", "-volname", "JBJ", "-srcfolder", stage, "-fs", "HFS+", "-format", "UDZO", "-ov", dmg], { stdio: "inherit" });
   rmSync(stage, { recursive: true, force: true });

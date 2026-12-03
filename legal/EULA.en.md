@@ -14,11 +14,14 @@ Please read this agreement carefully before using JBJ. By clicking **I accept** 
 - **Software**: the JBJ program, in every version and update, with its user guide and any other material supplied with it.
 - **Order**: the accepted quotation, order confirmation or invoice stating the Licensee, the validity period and the fee.
 - **Licence file**: the file digitally signed by the Licensor (extension `.jbjlic`) stating the company name and VAT number of the Licensee, any other companies covered and the validity period, which enables the Software to process PDFs.
+- **Annual licence**: a time-limited licence, valid for the period stated in the Order and in the Licence file.
+- **Perpetual licence**: a licence with no end for the versions of the Software released up to the last day of the Update period.
+- **Update period**: for the Perpetual licence, the period stated in the Licence file (normally one year from the first day of validity) during which the new versions of the Software released are included in the licence.
 - **Trial licence**: a free, short licence granted to evaluate the Software.
 
 ## 2. Licence grant
 
-The Licensor grants the Licensee a **non-exclusive, non-transferable, non-sublicensable** licence to use the Software, for the period stated in the Order and in the Licence file, in the course of its own professional business.
+The Licensor grants the Licensee a **non-exclusive, non-transferable, non-sublicensable** licence to use the Software, for the period stated in the Order and in the Licence file or, for the Perpetual licence, without time limit on the terms of article 3, in the course of its own professional business.
 
 The licence covers the company: Authorised users may install and use the Software on **all the Licensee’s computers**, at all its sites with the same VAT number. Other companies, even of the same group (subsidiaries, affiliates, sister companies), are covered only if named in the Order. The Licensee may process its customers’ PDFs with the Software.
 
@@ -26,7 +29,9 @@ The Software is licensed, not sold. Everything not expressly granted by this agr
 
 ## 3. Term, renewal and expiry
 
-The licence is valid from the first to the last day stated in the Licence file, **both included, Italian time**. There is no grace period after expiry.
+The Annual licence and the Trial licence are valid from the first to the last day stated in the Licence file, **both included, Italian time**. There is no grace period after expiry.
+
+The **Perpetual licence** is valid from the first day stated in the Licence file and **has no end**. It covers the versions of the Software released up to the last day of the Update period, included, Italian time: the Licensee may use them without time limit. Versions released after the end of the Update period do not process PDFs with that Licence file; the Update period may be renewed on the terms stated in the Order. The next two paragraphs, on expiry and renewal, concern the Annual licence and the Trial licence.
 
 On expiry without renewal, the Software **still opens but stops processing PDFs**, both in manual work and in Hot Folders: opening and analysing files, settings, the user guide and installing a new licence remain available. A PDF whose processing has already started is completed. PDFs waiting in Hot Folders stay in the input folder and are processed once a valid licence is installed.
 
@@ -36,7 +41,7 @@ The Software checks the licence using the computer’s date and time. Altering t
 
 ## 4. Fee and trial licence
 
-The fee and the payment terms are stated in the Order. The annual Licence file is delivered on payment; before payment the Licensor may deliver a provisional Licence file of limited duration.
+The fee and the payment terms are stated in the Order. The Licence file, annual or perpetual, is delivered on payment; before payment the Licensor may deliver a provisional Licence file of limited duration.
 
 The **Trial licence** is free, lasts for the period written in its Licence file and is meant for evaluating the Software. The warranty of article 10 does not apply to the Trial licence, and the Licensor is not liable for any damage under it, except for wilful misconduct or gross negligence.
 
@@ -72,7 +77,7 @@ The Licensor keeps a register of the licences issued (company name, VAT number, 
 
 ## 9. Updates and support
 
-Updates and support are provided on the terms stated in the Order. Without a specific agreement the Licensor is not obliged to provide them. Updates are governed by this agreement, or by the version of the agreement that accompanies them.
+Updates and support are provided on the terms stated in the Order. With the Perpetual licence, the versions released during the Update period are included in the licence. Without a specific agreement the Licensor is not obliged to provide them. Updates are governed by this agreement, or by the version of the agreement that accompanies them.
 
 ## 10. Warranty
 

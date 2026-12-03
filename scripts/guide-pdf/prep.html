@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>prep</title><body><p id="m">…</p>
+<script type="module">
+// preview settings for the guide screenshots: ?lang=en for English (default Italian), ?hot adds two sample hot folders
+import { newHotFolderFromSettings } from "/src/settings-api.ts";
+localStorage.clear();
+const q = new URLSearchParams(location.search);
+const base = { language: q.get("lang") === "en" ? "en" : "it" };
+localStorage.setItem("jbj.previewSettings", JSON.stringify(base));
+const { loadSettings } = await import("/src/settings-api.ts");
+const s = await loadSettings();
+const folder = (id, name, path, printer) => ({ ...newHotFolderFromSettings(s), id, name, path, enabled: true, printerName: printer.name, printerX: printer.x, printerY: printer.y });
+const hot = q.has("hot");
+const hotFolders = hot ? [
+  folder("hf-1", "Indigo", "/Volumes/Prestampa/HotFolder/Indigo", s.printers[2]),
+  folder("hf-2", "Nuvera", "/Volumes/Prestampa/HotFolder/Nuvera", s.printers[4]),
+] : [];
+localStorage.setItem("jbj.previewSettings", JSON.stringify({ ...base, hotFolders }));
+document.getElementById("m").textContent = `ok: ${base.language}, ${hotFolders.length} hot folders`;
+</script>

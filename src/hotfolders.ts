@@ -12,7 +12,8 @@ export interface HotFolderSnapshot {
   manualRunning: boolean;
   /** The hot folders hold the turn (a PDF in progress, or PDFs queued and not paused): Avvia waits. */
   manualBlocked: boolean;
-  /** The licence stops the queue: "licenceExpired" | "licenceMissing" | "licenceNotYet". */
+  /** The licence stops the queue: "licenceExpired" | "licenceMissing" | "licenceNotYet" |
+   *  "licenceUpdatesEnded" | "licenceOtherMachine". */
   licenceBlocked: string | null;
   active: ActiveHotJob | null;
   queue: QueuedHotFile[];
@@ -119,15 +120,15 @@ function demoSnapshot(base: HotFolderSnapshot, list: HotFolder[]): HotFolderSnap
     ...base,
     manualBlocked: !!first,
     folders,
-    active: first ? { folderId: first.id, folderName: first.name, file: "Shangri-La Frontier 12.pdf", startedAt: now - 42_000, phase: "resample", done: 61, total: 184, percent: 46, conformance: false } : null,
+    active: first ? { folderId: first.id, folderName: first.name, file: "Fumetto_vol12_interni.pdf", startedAt: now - 42_000, phase: "resample", done: 61, total: 184, percent: 46, conformance: false } : null,
     queue: first ? [
-      { seq: 8, folderId: first.id, folderName: first.name, file: "HOMUNCULUS 8.pdf", since: now - 95_000 },
-      { seq: 9, folderId: first.id, folderName: first.name, file: "SPY×FAMILY 3.pdf", since: now - 31_000 },
+      { seq: 8, folderId: first.id, folderName: first.name, file: "Romanzo_grafico_08.pdf", since: now - 95_000 },
+      { seq: 9, folderId: first.id, folderName: first.name, file: "Antologia_03.pdf", since: now - 31_000 },
     ] : [],
     history: first ? [
-      { at: now - 300_000, folderId: first.id, folderName: first.name, file: "GK60 interni.pdf", outcome: "warning", seconds: 74, message: "", notes: { untouchedPages: [12, 13], unreadablePages: [], unverifiedPages: [], leftUnsupported: 0, inlineImages: 0, specialBitmaps: 0 }, pdf: "/demo/WARNING/GK60 interni.pdf", log: "/demo/WARNING/GK60 interni.log" },
+      { at: now - 300_000, folderId: first.id, folderName: first.name, file: "Catalogo_interni.pdf", outcome: "warning", seconds: 74, message: "", notes: { untouchedPages: [12, 13], unreadablePages: [], unverifiedPages: [], leftUnsupported: 0, inlineImages: 0, specialBitmaps: 0 }, pdf: "/demo/WARNING/Catalogo_interni.pdf", log: "/demo/WARNING/Catalogo_interni.log" },
       { at: now - 900_000, folderId: first.id, folderName: first.name, file: "Copertina.pdf", outcome: "error", seconds: 2, message: "encrypted: ", notes: { untouchedPages: [], unreadablePages: [], unverifiedPages: [], leftUnsupported: 0, inlineImages: 0, specialBitmaps: 0 }, pdf: "/demo/ERROR/Copertina.pdf", log: "/demo/ERROR/Copertina.log" },
-      { at: now - 1_500_000, folderId: first.id, folderName: first.name, file: "HunterXHunter 10.pdf", outcome: "accepted", seconds: 31, message: "", notes: { untouchedPages: [], unreadablePages: [], unverifiedPages: [], leftUnsupported: 0, inlineImages: 0, specialBitmaps: 0 }, pdf: "/demo/OUT/HunterXHunter 10.pdf", log: null },
+      { at: now - 1_500_000, folderId: first.id, folderName: first.name, file: "Fumetto_vol10.pdf", outcome: "accepted", seconds: 31, message: "", notes: { untouchedPages: [], unreadablePages: [], unverifiedPages: [], leftUnsupported: 0, inlineImages: 0, specialBitmaps: 0 }, pdf: "/demo/OUT/Fumetto_vol10.pdf", log: null },
     ] : [],
   };
 }

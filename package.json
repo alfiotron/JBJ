@@ -1,7 +1,7 @@
 {
   "name": "jbj",
   "private": true,
-  "version": "0.4.5",
+  "version": "0.7.1",
   "type": "module",
   "description": "JBJ — PDF bitmap resampler (Tauri + Rust)",
   "scripts": {
@@ -11,6 +11,7 @@
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit && node scripts/check-guides.mjs",
     "licenses": "node scripts/third-party-licenses.mjs",
+    "guide:pdf": "node scripts/guide-pdf/build.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

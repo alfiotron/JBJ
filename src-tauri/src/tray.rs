@@ -118,6 +118,8 @@ pub fn plan(snap: &HotFolderSnapshot, en: bool) -> Plan {
     let licence = snap.licence_blocked.as_deref().map(|code| match code {
         "licenceExpired" => t("Licenza scaduta: elaborazione sospesa", "Licence expired: processing suspended"),
         "licenceNotYet" => t("Licenza non ancora valida: elaborazione sospesa", "Licence not valid yet: processing suspended"),
+        "licenceUpdatesEnded" => t("Versione non coperta dalla licenza: elaborazione sospesa", "Version not covered by the licence: processing suspended"),
+        "licenceOtherMachine" => t("Licenza di un altro computer: elaborazione sospesa", "Licence for another computer: processing suspended"),
         _ => t("Nessuna licenza: elaborazione sospesa", "No licence: processing suspended"),
     });
     let status = match (&snap.active, snap.paused, snap.manual_running) {

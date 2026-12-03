@@ -41,6 +41,11 @@ jbj-license issue --key ~/JBJ-licenze/chiavi/jbj-k1.key \
 
 - `--from` / `--until`: first and last day, Italian time, **both included**. No grace
   period: the licence ends at midnight after `--until`.
+- `--perpetual` instead of `--until`: a **perpetual licence** with no end, covering the JBJ
+  versions released up to the end of `--updates-until` (default: one year from `--from`, e.g.
+  `--from 2026-12-02` → updates until 2027-12-01). Later versions refuse it; the earlier ones
+  keep working forever. To renew the updates, issue a new perpetual licence (new id) with a
+  later `--updates-until`.
 - `--also "Name|VAT"`: another company of the group named in the order (repeatable).
 - `--trial`: a trial licence (give it a short validity, e.g. 30 days).
 - Provisional licence before payment: an ordinary licence with a short `--until`, then the
@@ -50,6 +55,24 @@ jbj-license issue --key ~/JBJ-licenze/chiavi/jbj-k1.key \
 
 Every issued file is verified again with the app's public keys before it is written. Keep
 the register and the issued files outside the repository (they hold customer data).
+
+### Master licence (the licensor's own, for development)
+
+A master licence has no end, works with every version and only on the computers it names,
+so the developer never installs a licence again. On the development computer:
+
+```sh
+jbj-license issue --key <key file> --id JBJ-MASTER-0001 \
+  --company "<licensor>" --vat <VAT number> \
+  --from <first day> --master --this-machine --out <file>.jbjlic
+```
+
+then install it once (drag it onto JBJ). For another computer, run `jbj-license machine-code`
+there (or read *Computer code* in JBJ › Settings › Licence) and add
+`--machine XXXX-XXXX-XXXX-XXXX` (repeatable) instead of, or with, `--this-machine`. The code is
+derived one-way from the system's own identifier (macOS hardware UUID, Windows MachineGuid,
+Linux machine-id): it changes only if the system is reinstalled (Windows, Linux) or the
+logic board is replaced (Mac). Never give a master licence to a customer.
 
 ## 3. Check a file
 

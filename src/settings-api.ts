@@ -295,18 +295,24 @@ export function openGuide(section?: string): Promise<unknown> {
 export interface LicenceCompany { name: string; vat: string }
 export interface LicenceInfo {
   id: string;
-  kind: "full" | "trial";
+  kind: "full" | "trial" | "perpetual" | "master";
   licensee: LicenceCompany;
   alsoCovers: LicenceCompany[];
-  /** YYYY-MM-DD, Italian time, both included. */
+  /** YYYY-MM-DD, Italian time, both included; no validUntil = no end (perpetual, master). */
   validFrom: string;
-  validUntil: string;
+  validUntil: string | null;
+  /** Perpetual licence: last day of the updates covered. */
+  updatesUntil: string | null;
 }
 export interface LicenceStatus {
-  state: "valid" | "expiring" | "expired" | "notYet" | "missing";
+  /** updatesEnded: perpetual licence, this version is newer than its updates;
+   *  otherMachine: master licence of another computer. */
+  state: "valid" | "expiring" | "expired" | "notYet" | "updatesEnded" | "otherMachine" | "missing";
   licence: LicenceInfo | null;
-  /** Days left (valid / expiring) or days to the start (notYet). */
+  /** Days left (valid / expiring, licences with an end) or days to the start (notYet). */
   days: number | null;
+  /** Perpetual licence whose year of updates is over (this version stays covered). */
+  updatesEnded: boolean;
   clockBehind: boolean;
   /** Licence files refused: [file name, reason code]. */
   refused: [string, string][];
@@ -315,8 +321,9 @@ export interface LicenceStatus {
 /** In a browser preview there is no licence store: shown as valid so the UI can be tried. */
 const PREVIEW_LICENCE: LicenceStatus = {
   state: "valid",
-  licence: { id: "JBJ-DEMO-0001", kind: "full", licensee: { name: "Tipografia Demo S.r.l.", vat: "IT01234567890" }, alsoCovers: [], validFrom: "2026-12-01", validUntil: "2027-11-30" },
+  licence: { id: "JBJ-DEMO-0001", kind: "full", licensee: { name: "Tipografia Demo S.r.l.", vat: "IT01234567890" }, alsoCovers: [], validFrom: "2026-12-01", validUntil: "2027-11-30", updatesUntil: null },
   days: 364,
+  updatesEnded: false,
   clockBehind: false,
   refused: [],
 };
@@ -327,12 +334,18 @@ export async function getLicenceStatus(): Promise<LicenceStatus> {
   return inTauri ? invoke<LicenceStatus>("get_licence_status") : PREVIEW_LICENCE;
 }
 
+/** This computer's code, for master licences (null if the system does not tell it). */
+export async function getMachineCode(): Promise<string | null> {
+  return inTauri ? invoke<string | null>("get_machine_code") : null;
+}
+
 export function onLicenceChanged(cb: (s: LicenceStatus) => void): void {
   if (inTauri) void listen<LicenceStatus>("licence-changed", ({ payload }) => cb(payload));
 }
 
 /** A YYYY-MM-DD licence date in the UI language ("30 novembre 2027"). */
-export function licenceDate(d: string, lang: Lang): string {
+export function licenceDate(d: string | null, lang: Lang): string {
+  if (!d) return "";
   const [y, m, day] = d.split("-").map(Number);
   if (!y || !m || !day) return d;
   return new Intl.DateTimeFormat(lang === "en" ? "en-GB" : "it-IT", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(y, m - 1, day)));

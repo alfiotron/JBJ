@@ -464,7 +464,7 @@ function simulate() {
       status = "done";
       summary = {
         output: outPath(doc!) ?? "",
-        outputSize: 0,
+        outputSize: Math.round(doc!.analysis!.fileSize * 0.82), // preview only: plausible numbers
         pages,
         resampled: todo,
         removed: doc!.analysis!.scan.counts.remove,
@@ -474,7 +474,7 @@ function simulate() {
         recolored: 0,
         deviceGray: 0,
         debugDir: null,
-        seconds: 0,
+        seconds: Math.max(4, Math.round(pages / 9)),
         untouchedPages: doc!.analysis!.scan.untouchedPages,
         unreadablePages: doc!.analysis!.scan.unreadablePages,
         overprintSkippedDg: doc!.analysis!.scan.overprintSkippedDg,
@@ -574,6 +574,8 @@ function licenceBanner(s: LicenceStatus): { text: string; error: boolean } | nul
     case "missing": return { text: t("lic.banner.missing"), error: true };
     case "expired": return { text: t("lic.banner.expired", { date: until }), error: true };
     case "notYet": return { text: t("lic.banner.notYet", { date: l ? licenceDate(l.validFrom, lang()) : "" }), error: true };
+    case "updatesEnded": return { text: t("lic.banner.updatesEnded", { date: l ? licenceDate(l.updatesUntil, lang()) : "" }), error: true };
+    case "otherMachine": return { text: t("lic.banner.otherMachine"), error: true };
     case "expiring": return { text: (s.days ?? 0) <= 1 ? t("lic.banner.today", { date: until }) : t("lic.banner.expiring", { date: until, days: days(s.days ?? 0) }), error: false };
     default: return l?.kind === "trial" ? { text: t("lic.banner.trial", { date: until }), error: false } : null;
   }

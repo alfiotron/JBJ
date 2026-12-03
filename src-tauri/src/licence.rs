@@ -3,17 +3,22 @@
 //!
 //! - Licence files are read from the user's config folder (`licences/`) and from a folder for
 //!   the whole computer (installed once by IT): macOS `/Library/Application Support/JBJ`,
-//!   Windows `%ProgramData%\JBJ`, Linux `/etc/jbj`. The valid one ending last decides; an
-//!   early renewal waits for its first day.
-//! - Time: `max(system clock, latest time seen, build time)`, so turning the clock back gains
+//!   Windows `%ProgramData%\JBJ`, Linux `/etc/jbj`. The valid one ending last decides (a
+//!   perpetual or master licence never ends); an early renewal waits for its first day.
+//! - A perpetual licence covers the versions released up to the end of its updates (release time
+//!   `JBJ_RELEASE_EPOCH`, the time of the commit built, see build.rs); a master licence only
+//!   the computers it names ([`jbj_licence::machine_code`], read only when a master licence is
+//!   installed, outside the lock, with a time limit).
+//! - Time: `max(system clock, latest time seen, release time)`, so turning the clock back gains
 //!   nothing and never blocks either. A clock once set far in the future is cleared by
 //!   installing a licence issued later than the one that last cleared it.
 //! - No grace period, nothing sent anywhere. A job already started always finishes.
 
 use crate::licence_keys::PUBLIC_KEYS;
-use jbj_licence::{Kind, Licence, PublicKey, State};
+use jbj_licence::{Kind, Licence, PublicKey, State, Uncovered};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::io::Read;
 use std::sync::Mutex;
 
 /// Days before the end when JBJ starts to warn.
@@ -25,8 +30,9 @@ const CLOCK_BEHIND: i64 = 48 * 3_600;
 pub const STATE_FILE: &str = "licence-state.json";
 pub const DIR: &str = "licences";
 
-fn build_epoch() -> i64 {
-    option_env!("JBJ_BUILD_EPOCH").and_then(|s| s.parse().ok()).unwrap_or(0)
+/// When this version was released (the commit built, set by build.rs); 0 if unknown.
+fn release_epoch() -> i64 {
+    option_env!("JBJ_RELEASE_EPOCH").and_then(|s| s.parse().ok()).filter(|&e| e > 0).unwrap_or(0)
 }
 
 fn system_now() -> i64 {
@@ -63,6 +69,10 @@ pub enum Refusal {
     Expired,
     /// The licence starts later.
     NotYet,
+    /// Perpetual licence: this version came out after the end of its updates.
+    UpdatesEnded,
+    /// Master licence for another computer.
+    OtherMachine,
 }
 
 impl Refusal {
@@ -71,6 +81,8 @@ impl Refusal {
             Refusal::Missing => "licenceMissing",
             Refusal::Expired => "licenceExpired",
             Refusal::NotYet => "licenceNotYet",
+            Refusal::UpdatesEnded => "licenceUpdatesEnded",
+            Refusal::OtherMachine => "licenceOtherMachine",
         }
     }
 }
@@ -92,13 +104,15 @@ pub struct CompanyInfo {
 #[serde(rename_all = "camelCase")]
 pub struct LicenceInfo {
     pub id: String,
-    /// "full" | "trial".
+    /// "full" | "trial" | "perpetual" | "master".
     pub kind: &'static str,
     pub licensee: CompanyInfo,
     pub also_covers: Vec<CompanyInfo>,
-    /// `YYYY-MM-DD`, Italian time, both included.
+    /// `YYYY-MM-DD`, Italian time, both included; no `valid_until` = no end.
     pub valid_from: String,
-    pub valid_until: String,
+    pub valid_until: Option<String>,
+    /// Perpetual licence: last day of the updates covered.
+    pub updates_until: Option<String>,
 }
 
 impl From<&Licence> for LicenceInfo {
@@ -106,11 +120,12 @@ impl From<&Licence> for LicenceInfo {
         let c = |c: &jbj_licence::Company| CompanyInfo { name: c.name.clone(), vat: c.vat.clone() };
         LicenceInfo {
             id: l.id.clone(),
-            kind: if l.kind == Kind::Trial { "trial" } else { "full" },
+            kind: l.kind.name(),
             licensee: c(&l.licensee),
             also_covers: l.also_covers.iter().map(c).collect(),
             valid_from: l.valid_from.clone(),
             valid_until: l.valid_until.clone(),
+            updates_until: l.updates_until.clone(),
         }
     }
 }
@@ -119,11 +134,17 @@ impl From<&Licence> for LicenceInfo {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LicenceStatus {
-    /// "valid" | "expiring" (valid, ends within [`WARN_DAYS`]) | "expired" | "notYet" | "missing".
+    /// "valid" | "expiring" (valid, ends within [`WARN_DAYS`]) | "expired" | "notYet" |
+    /// "updatesEnded" (perpetual licence, this version is newer than its updates) |
+    /// "otherMachine" (master licence of another computer) | "missing".
     pub state: &'static str,
     pub licence: Option<LicenceInfo>,
-    /// Whole days left including today (valid / expiring), days to the start (notYet).
+    /// Whole days left including today (valid / expiring, licences with an end), days to the
+    /// start (notYet).
     pub days: Option<i64>,
+    /// Perpetual licence: its year of updates is over (this version stays covered).
+    pub updates_ended: bool,
+
     /// The computer's date is well behind the time JBJ trusts.
     pub clock_behind: bool,
     /// Licence files found but refused (damaged, foreign key…): file name and reason code.
@@ -157,6 +178,25 @@ pub struct LicenceStore {
     state_path: PathBuf,
     keys: &'static [PublicKey],
     inner: Mutex<Inner>,
+    /// When this version was released, 0 if unknown (then no perpetual licence covers it).
+    release_time: i64,
+    /// This computer's code once read (only successes are kept: a failure is tried again).
+    machine: Mutex<Option<String>>,
+}
+
+/// Reads a licence file: a regular file of at most [`jbj_licence::MAX_LEN`] bytes (anything
+/// bigger is refused before it is read whole).
+fn read_licence_file(p: &Path) -> Result<String, String> {
+    let f = std::fs::File::open(p).map_err(|_| "unreadable".to_string())?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("unreadable".into());
+    }
+    let mut buf = Vec::new();
+    f.take(jbj_licence::MAX_LEN as u64 + 1).read_to_end(&mut buf).map_err(|_| "unreadable".to_string())?;
+    if buf.len() > jbj_licence::MAX_LEN {
+        return Err("malformed".into());
+    }
+    String::from_utf8(buf).map_err(|_| "malformed".to_string())
 }
 
 /// Folder read for licences installed for every user of the computer.
@@ -184,9 +224,32 @@ impl LicenceStore {
             state_path,
             keys,
             inner: Mutex::new(Inner { licences: Vec::new(), refused: Vec::new(), clock, saved_max: clock.max_seen }),
+            release_time: release_epoch(),
+            machine: Mutex::new(None),
         };
         store.reload();
         store
+    }
+
+    /// This computer's code (read from the system the first time, with a time limit). Never
+    /// called with the licence lock held.
+    pub fn machine_code(&self) -> Option<String> {
+        if let Some(code) = self.machine.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Some(code);
+        }
+        let code = jbj_licence::machine_code()?;
+        *self.machine.lock().unwrap_or_else(|p| p.into_inner()) = Some(code.clone());
+        Some(code)
+    }
+
+    /// Release time as the coverage check wants it: unknown = covered by no perpetual licence.
+    fn release_for_cover(&self) -> i64 {
+        if self.release_time > 0 { self.release_time } else { i64::MAX }
+    }
+
+    /// The computer's code, only if a master licence needs it.
+    fn machine_if(&self, needed: bool) -> Option<String> {
+        if needed { self.machine_code() } else { None }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -203,7 +266,7 @@ impl LicenceStore {
             paths.sort();
             for p in paths {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match std::fs::read_to_string(&p).map_err(|_| "unreadable".to_string()).and_then(|t| jbj_licence::verify(&t, self.keys).map_err(|e| e.code().to_string())) {
+                match read_licence_file(&p).and_then(|t| jbj_licence::verify(&t, self.keys).map_err(|e| e.code().to_string())) {
                     Ok(l) if !licences.iter().any(|o: &Licence| o.id == l.id && o.issued_at == l.issued_at) => licences.push(l),
                     Ok(_) => {}
                     Err(code) => refused.push((name, code)),
@@ -223,7 +286,7 @@ impl LicenceStore {
                 self.save_clock(inner);
             }
         }
-        system.max(inner.clock.max_seen).max(build_epoch())
+        system.max(inner.clock.max_seen).max(self.release_time)
     }
 
     fn save_clock(&self, inner: &mut Inner) {
@@ -241,22 +304,41 @@ impl LicenceStore {
     }
 
     pub fn status_at(&self, system: i64) -> LicenceStatus {
+        // the computer's code is read only for a master licence, and never under the lock
+        let needs_machine = self.lock().licences.iter().any(|l| l.kind == Kind::Master);
+        let machine = self.machine_if(needs_machine);
+        let release = self.release_for_cover();
         let mut inner = self.lock();
         let now = self.trusted_now(&mut inner, system);
         let clock_behind = system + CLOCK_BEHIND < now;
         let refused = inner.refused.clone();
-        let Some(lic) = jbj_licence::best(&inner.licences, now) else {
-            return LicenceStatus { state: "missing", licence: None, days: None, clock_behind, refused };
-        };
+        let (covered, uncovered): (Vec<&Licence>, Vec<&Licence>) =
+            inner.licences.iter().partition(|l| jbj_licence::covers(l, release, machine.as_deref()).is_ok());
+        let covered: Vec<Licence> = covered.into_iter().cloned().collect();
+        let base = LicenceStatus { state: "missing", licence: None, days: None, updates_ended: false, clock_behind, refused };
+        let best = jbj_licence::best(&covered, now);
+        // a licence valid now but not for this copy explains more than an expired one
+        if best.is_none_or(|l| jbj_licence::state_at(l, now) != State::Valid) {
+            if let Some(l) = uncovered.iter().filter(|l| jbj_licence::state_at(l, now) == State::Valid).max_by_key(|l| l.issued_at) {
+                let state = match jbj_licence::covers(l, release, machine.as_deref()) {
+                    Err(Uncovered::NewerVersion) => "updatesEnded",
+                    _ => "otherMachine",
+                };
+                return LicenceStatus { state, licence: Some((*l).into()), ..base };
+            }
+        }
+        let Some(lic) = best else { return base };
         let (state, days) = match jbj_licence::state_at(lic, now) {
+            State::Valid if lic.expires_at.is_none() => ("valid", None),
             State::Valid => {
-                let days = (lic.expires_at - now + 86_399) / 86_400;
+                let days = (lic.end() - now + 86_399) / 86_400;
                 (if days <= WARN_DAYS { "expiring" } else { "valid" }, Some(days))
             }
             State::NotYet => ("notYet", Some((lic.starts_at - now + 86_399) / 86_400)),
             State::Expired => ("expired", None),
         };
-        LicenceStatus { state, licence: Some(lic.into()), days, clock_behind, refused }
+        let updates_ended = lic.kind == Kind::Perpetual && lic.updates_end().is_some_and(|end| now >= end);
+        LicenceStatus { state, licence: Some(lic.into()), days, updates_ended, ..base }
     }
 
     /// The gate of every PDF job, manual or hot folder: checked when the job starts.
@@ -268,10 +350,20 @@ impl LicenceStore {
         let st = self.status_at(system);
         match st.state {
             "valid" | "expiring" => Ok(JobPermit {
-                licence: st.licence.map(|l| format!("licence {} ({}): {} {}, valid until {}", l.id, l.kind, l.licensee.name, l.licensee.vat, l.valid_until)),
+                licence: st.licence.map(|l| {
+                    let end = match (l.kind, &l.valid_until, &l.updates_until) {
+                        ("master", _, _) => "no end, this computer".to_string(),
+                        (_, Some(until), _) => format!("valid until {until}"),
+                        (_, None, Some(updates)) => format!("no end, updates until {updates}"),
+                        _ => "no end".to_string(),
+                    };
+                    format!("licence {} ({}): {} {}, {end}", l.id, l.kind, l.licensee.name, l.licensee.vat)
+                }),
             }),
             "expired" => Err(Refusal::Expired),
             "notYet" => Err(Refusal::NotYet),
+            "updatesEnded" => Err(Refusal::UpdatesEnded),
+            "otherMachine" => Err(Refusal::OtherMachine),
             _ => Err(Refusal::Missing),
         }
     }
@@ -289,14 +381,17 @@ impl LicenceStore {
         let path = self.user_dir.join(format!("{name}-{}.{}", lic.issued_at, jbj_licence::EXTENSION));
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, text.trim_start_matches('\u{feff}').trim().as_bytes()).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("write: {e}"))?;
-        {
+        // a licence issued after the last reset clears a clock once set in the future, but only
+        // one that covers this copy (not another computer's master, not a perpetual licence of
+        // older versions), and never to a time before it was issued
+        let machine = self.machine_if(lic.kind == Kind::Master);
+        if jbj_licence::covers(&lic, self.release_for_cover(), machine.as_deref()).is_ok() {
             let mut inner = self.lock();
-            // a licence issued after the last reset clears a clock once set in the future
-            if lic.issued_at > inner.clock.reset_issued && system < inner.clock.max_seen {
-                inner.clock.max_seen = system;
-                inner.clock.reset_issued = lic.issued_at;
-                self.save_clock(&mut inner);
-            } else if lic.issued_at > inner.clock.reset_issued {
+            if lic.issued_at > inner.clock.reset_issued {
+                let floor = system.max(lic.issued_at).max(self.release_time);
+                if floor < inner.clock.max_seen {
+                    inner.clock.max_seen = floor;
+                }
                 inner.clock.reset_issued = lic.issued_at;
                 self.save_clock(&mut inner);
             }
@@ -310,7 +405,7 @@ impl LicenceStore {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use jbj_licence::{rome_midnight, Company};
+    use jbj_licence::{rome_midnight, Company, End};
 
     fn key() -> (SigningKey, &'static [PublicKey]) {
         let sk = SigningKey::from_bytes(&[3u8; 32]);
@@ -319,7 +414,12 @@ mod tests {
     }
 
     fn licence(sk: &SigningKey, id: &str, from: &str, until: &str, issued: i64) -> String {
-        let l = jbj_licence::new_licence(id, Kind::Full, Company { name: "Tipografia Prova".into(), vat: "IT01234567890".into() }, vec![], from, until, issued).unwrap();
+        let l = jbj_licence::new_licence(id, Kind::Full, Company { name: "Tipografia Prova".into(), vat: "IT01234567890".into() }, vec![], from, End::Until(until.into()), issued).unwrap();
+        jbj_licence::sign(&l, "t1", sk).unwrap()
+    }
+
+    fn special(sk: &SigningKey, id: &str, kind: Kind, end: End, issued: i64) -> String {
+        let l = jbj_licence::new_licence(id, kind, Company { name: "Tipografia Prova".into(), vat: "IT01234567890".into() }, vec![], "2026-12-01", end, issued).unwrap();
         jbj_licence::sign(&l, "t1", sk).unwrap()
     }
 
@@ -400,5 +500,93 @@ mod tests {
         std::fs::write(dir.join("machine/broken.jbjlic"), b"{}").unwrap();
         s.reload();
         assert_eq!(s.status_at(DEC_1 + 2 * DAY).refused, vec![("broken.jbjlic".to_string(), "malformed".to_string())]);
+    }
+
+    #[test]
+    fn perpetual_licence_never_expires_for_the_versions_of_its_year() {
+        let (sk, keys) = key();
+        let (mut s, _) = store("perpetual", keys);
+        let updates_end = rome_midnight((2027, 12, 1));
+        s.release_time = updates_end - DAY; // released during the year of updates
+        s.install_at(&special(&sk, "JBJ-P", Kind::Perpetual, End::UpdatesUntil("2027-11-30".into()), DEC_1), DEC_1).unwrap();
+        let st = s.status_at(DEC_1 + DAY);
+        assert_eq!((st.state, st.days, st.updates_ended), ("valid", None, false));
+        assert_eq!(st.licence.as_ref().unwrap().updates_until.as_deref(), Some("2027-11-30"));
+        // years later: still valid, never "expiring", updates over
+        let later = updates_end + 3_000 * DAY;
+        let st = s.status_at(later);
+        assert_eq!((st.state, st.updates_ended), ("valid", true));
+        assert!(s.authorize_at(later).unwrap().log_line().unwrap().contains("updates until 2027-11-30"));
+        // a version built after the updates refuses it
+        s.release_time = updates_end;
+        let st = s.status_at(later);
+        assert_eq!(st.state, "updatesEnded");
+        assert_eq!(s.authorize_at(later).unwrap_err(), Refusal::UpdatesEnded);
+        // ...unless an annual licence covers it
+        s.install_at(&licence(&sk, "JBJ-A", "2026-12-01", "2099-12-31", DEC_1 + DAY), later).unwrap();
+        assert_eq!(s.status_at(later).licence.unwrap().id, "JBJ-A");
+    }
+
+    #[test]
+    fn master_licence_works_only_on_its_computer() {
+        let (sk, keys) = key();
+        let (mut s, _) = store("master", keys);
+        s.release_time = i64::MAX / 2; // any version
+        let here = jbj_licence::machine_code_from("this-computer");
+        s.machine = Mutex::new(Some(here.clone()));
+        s.install_at(&special(&sk, "JBJ-M", Kind::Master, End::Machines(vec![here.clone()]), DEC_1), DEC_1).unwrap();
+        let st = s.status_at(DEC_1 + 5_000 * DAY);
+        assert_eq!((st.state, st.days), ("valid", None));
+        assert_eq!(s.machine_code().as_deref(), Some(here.as_str()));
+        assert!(s.authorize_at(DEC_1 + 5_000 * DAY).unwrap().log_line().unwrap().contains("this computer"));
+        // the same file on another computer
+        let (mut other, _) = store("master-other", keys);
+        other.machine = Mutex::new(Some(jbj_licence::machine_code_from("another-computer")));
+        other.install_at(&special(&sk, "JBJ-M", Kind::Master, End::Machines(vec![here]), DEC_1), DEC_1).unwrap();
+        assert_eq!(other.status_at(DEC_1 + DAY).state, "otherMachine");
+        assert_eq!(other.authorize_at(DEC_1 + DAY).unwrap_err(), Refusal::OtherMachine);
+    }
+
+    #[test]
+    fn unknown_release_date_covers_no_perpetual_licence() {
+        let (sk, keys) = key();
+        let (mut s, _) = store("no-release", keys);
+        s.release_time = 0;
+        s.install_at(&special(&sk, "JBJ-P", Kind::Perpetual, End::UpdatesUntil("2027-11-30".into()), DEC_1), DEC_1).unwrap();
+        assert_eq!(s.status_at(DEC_1 + DAY).state, "updatesEnded");
+    }
+
+    #[test]
+    fn only_a_licence_for_this_copy_clears_a_clock_set_in_the_future() {
+        let (sk, keys) = key();
+        let (mut s, _) = store("reset", keys);
+        s.release_time = DEC_1;
+        s.machine = Mutex::new(Some(jbj_licence::machine_code_from("this-computer")));
+        s.install_at(&licence(&sk, "JBJ-1", "2026-12-01", "2027-01-31", DEC_1 - DAY), DEC_1).unwrap();
+        let end = rome_midnight((2027, 2, 1));
+        s.status_at(end + 10 * DAY); // the clock went to the future once: expired
+        let before = s.lock().clock;
+        // another computer's master licence, issued later, does not clear it
+        let foreign = special(&sk, "JBJ-M", Kind::Master, End::Machines(vec![jbj_licence::machine_code_from("another-computer")]), end + 20 * DAY);
+        s.install_at(&foreign, DEC_1 + DAY).unwrap();
+        assert_eq!(s.lock().clock, before, "clock untouched");
+        assert!(s.authorize_at(DEC_1 + DAY).is_err(), "the expired annual licence stays expired");
+        // a renewal for this copy clears it, but not to before its own issue time
+        let issued = DEC_1 + 5 * DAY;
+        s.install_at(&licence(&sk, "JBJ-2", "2026-12-01", "2027-11-30", issued), DEC_1 + DAY).unwrap();
+        assert_eq!(s.lock().clock.max_seen, issued);
+    }
+
+    #[test]
+    fn oversized_licence_files_are_refused_without_reading_them_whole() {
+        let (_, keys) = key();
+        let (s, dir) = store("big", keys);
+        std::fs::create_dir_all(dir.join(DIR)).unwrap();
+        std::fs::write(dir.join(DIR).join("huge.jbjlic"), vec![b' '; jbj_licence::MAX_LEN + 10]).unwrap();
+        std::fs::create_dir_all(dir.join(DIR).join("folder.jbjlic")).unwrap();
+        s.reload();
+        let refused = s.status_at(DEC_1).refused;
+        assert!(refused.contains(&("huge.jbjlic".to_string(), "malformed".to_string())), "{refused:?}");
+        assert!(refused.contains(&("folder.jbjlic".to_string(), "unreadable".to_string())), "{refused:?}");
     }
 }

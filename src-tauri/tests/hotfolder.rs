@@ -399,7 +399,7 @@ fn without_a_valid_licence_pdfs_wait_in_in_with_a_notice_and_resume_after_instal
     use ed25519_dalek::SigningKey;
     use jbj_lib::hotfolder::{Authorizer, LICENCE_NOTICE};
     use jbj_lib::licence::LicenceStore;
-    use jbj_licence::{Company, Kind, PublicKey};
+    use jbj_licence::{Company, End, Kind, PublicKey};
     let r = root("licence");
     jbj_lib::hotfolder::ensure_dirs(&r).unwrap();
     let sk = SigningKey::from_bytes(&[5u8; 32]);
@@ -433,7 +433,7 @@ fn without_a_valid_licence_pdfs_wait_in_in_with_a_notice_and_resume_after_instal
         let y = yoe + era * 400 + i64::from(m <= 2);
         format!("{y:04}-{m:02}-{day:02}")
     };
-    let lic = jbj_licence::new_licence("JBJ-T-9", Kind::Trial, Company { name: "Prova".into(), vat: "IT1".into() }, vec![], &today(-2), &today(30), now).unwrap();
+    let lic = jbj_licence::new_licence("JBJ-T-9", Kind::Trial, Company { name: "Prova".into(), vat: "IT1".into() }, vec![], &today(-2), End::Until(today(30)), now).unwrap();
     store.install(&jbj_licence::sign(&lic, "t1", &sk).unwrap()).unwrap();
     h.engine.wake();
     wait_for("processed", LONG, || h.engine.snapshot().history.len() == 1);

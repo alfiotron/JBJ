@@ -473,6 +473,7 @@ ol.hot-list { padding-inline-start: 24px; }
 /* Settings › Licence */
 .lic-state { font-weight: 500; }
 .lic-state.bad { color: var(--accent); }
+.lic-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; letter-spacing: .02em; -webkit-user-select: text; user-select: text; cursor: text; }
 .lic-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .lic-paste { grid-column: 2; display: grid; gap: 8px; }
 .lic-paste textarea {

@@ -11,7 +11,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
-use jbj_licence::{Company, Kind, PublicKey};
+use jbj_licence::{Company, End, Kind, PublicKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -30,6 +30,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once from the command line
 enum Cmd {
     /// Creates a signing key pair: the private key encrypted with a passphrase, the public key
     /// added to the app.
@@ -64,12 +65,28 @@ enum Cmd {
         /// First day of validity, Italian time (YYYY-MM-DD).
         #[arg(long)]
         from: String,
-        /// Last day of validity, Italian time, included (YYYY-MM-DD).
-        #[arg(long)]
-        until: String,
-        /// Evaluation licence instead of a bought one.
-        #[arg(long)]
+        /// Annual or trial licence: last day of validity, Italian time, included (YYYY-MM-DD).
+        #[arg(long, conflicts_with_all = ["perpetual", "master"])]
+        until: Option<String>,
+        /// Evaluation licence instead of a bought one (with --until).
+        #[arg(long, requires = "until")]
         trial: bool,
+        /// Perpetual licence: no end, for the JBJ versions released until --updates-until.
+        #[arg(long, conflicts_with = "master")]
+        perpetual: bool,
+        /// Perpetual licence: last day of the updates included (default: one year from --from).
+        #[arg(long, requires = "perpetual")]
+        updates_until: Option<String>,
+        /// Master licence (the licensor's own, for development): no end, every version, only on
+        /// the computers given with --machine / --this-machine.
+        #[arg(long)]
+        master: bool,
+        /// Master licence: code of a computer (from `jbj-license machine-code` run on it); repeatable.
+        #[arg(long = "machine", requires = "master")]
+        machines: Vec<String>,
+        /// Master licence: add this computer.
+        #[arg(long, requires = "master")]
+        this_machine: bool,
         /// Output file (default: <id>.jbjlic).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -80,6 +97,8 @@ enum Cmd {
         #[arg(long, default_value = DEFAULT_APP_KEYS)]
         app_keys: PathBuf,
     },
+    /// Prints the code of this computer, for master licences.
+    MachineCode,
     /// Verifies a licence file with the app's public keys and shows what it contains.
     Verify {
         file: PathBuf,
@@ -113,10 +132,31 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Keygen { kid, out, app_keys } => keygen(&kid, &out, &app_keys),
-        Cmd::Issue { key, id, company, vat, also, from, until, trial, out, registry, app_keys } => {
+        Cmd::Issue { key, id, company, vat, also, from, until, trial, perpetual, updates_until, master, mut machines, this_machine, out, registry, app_keys } => {
             let also = also.iter().map(|s| parse_company(s)).collect::<Result<Vec<_>, _>>()?;
-            let kind = if trial { Kind::Trial } else { Kind::Full };
-            issue(&key, &id, Company { name: company.trim().into(), vat: vat.trim().into() }, also, &from, &until, kind, out, registry, &app_keys)
+            let (kind, end) = if master {
+                if this_machine {
+                    machines.push(jbj_licence::machine_code().ok_or("the code of this computer cannot be read")?);
+                }
+                if machines.is_empty() {
+                    return Err("a master licence needs --this-machine or at least one --machine CODE".into());
+                }
+                (Kind::Master, End::Machines(machines))
+            } else if perpetual {
+                let updates = match updates_until {
+                    Some(u) => u,
+                    None => jbj_licence::one_year_later(&from).ok_or("--from is not a date (YYYY-MM-DD)")?,
+                };
+                (Kind::Perpetual, End::UpdatesUntil(updates))
+            } else {
+                let until = until.ok_or("give --until (annual or trial licence), --perpetual or --master")?;
+                (if trial { Kind::Trial } else { Kind::Full }, End::Until(until))
+            };
+            issue(&key, &id, Company { name: company.trim().into(), vat: vat.trim().into() }, also, &from, end, kind, out, registry, &app_keys)
+        }
+        Cmd::MachineCode => {
+            println!("{}", jbj_licence::machine_code().ok_or("the code of this computer cannot be read")?);
+            Ok(())
         }
         Cmd::Verify { file, app_keys } => {
             let keys = read_app_keys(&app_keys)?;
@@ -219,7 +259,7 @@ fn unlock(path: &Path) -> Result<(String, SigningKey), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn issue(key: &Path, id: &str, licensee: Company, also: Vec<Company>, from: &str, until: &str, kind: Kind, out: Option<PathBuf>, registry: Option<PathBuf>, app_keys: &Path) -> Result<(), String> {
+fn issue(key: &Path, id: &str, licensee: Company, also: Vec<Company>, from: &str, end: End, kind: Kind, out: Option<PathBuf>, registry: Option<PathBuf>, app_keys: &Path) -> Result<(), String> {
     let keys = read_app_keys(app_keys)?;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("the licence id may contain letters, digits, - and _".into());
@@ -229,7 +269,7 @@ fn issue(key: &Path, id: &str, licensee: Company, also: Vec<Company>, from: &str
         return Err(format!("{} already exists", out.display()));
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let lic = jbj_licence::new_licence(id, kind, licensee, also, from, until, now).map_err(|e| e.to_string())?;
+    let lic = jbj_licence::new_licence(id, kind, licensee, also, from, end, now).map_err(|e| e.to_string())?;
     let (kid, sk) = unlock(key)?;
     let text = jbj_licence::sign(&lic, &kid, &sk).map_err(|e| e.to_string())?;
     // the same check the app does, with the app's keys
@@ -239,35 +279,68 @@ fn issue(key: &Path, id: &str, licensee: Company, also: Vec<Company>, from: &str
     }
     std::fs::OpenOptions::new().write(true).create_new(true).open(&out).and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("{}: {e}", out.display()))?;
     if let Some(reg) = registry {
+        upgrade_registry(&reg)?;
         let new = !reg.exists();
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&reg).map_err(|e| format!("{}: {e}", reg.display()))?;
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         if new {
-            writeln!(f, "issued_at,id,kind,company,vat,also_covers,valid_from,valid_until,kid,file").map_err(|e| e.to_string())?;
+            writeln!(f, "{REGISTRY_HEADER}").map_err(|e| e.to_string())?;
         }
         let also = lic.also_covers.iter().map(|c| format!("{}|{}", c.name, c.vat)).collect::<Vec<_>>().join("; ");
-        writeln!(f, "{},{},{},{},{},{},{},{},{},{}", lic.issued_at, q(&lic.id), kind_name(lic.kind), q(&lic.licensee.name), q(&lic.licensee.vat), q(&also), lic.valid_from, lic.valid_until, q(&kid), q(&out.display().to_string())).map_err(|e| e.to_string())?;
+        writeln!(
+            f,
+            "{},{},{},{},{},{},{},{},{},{},{},{}",
+            lic.issued_at,
+            q(&lic.id),
+            lic.kind.name(),
+            q(&lic.licensee.name),
+            q(&lic.licensee.vat),
+            q(&also),
+            lic.valid_from,
+            lic.valid_until.as_deref().unwrap_or(""),
+            q(&kid),
+            q(&out.display().to_string()),
+            lic.updates_until.as_deref().unwrap_or(""),
+            q(&lic.machines.join("; "))
+        )
+        .map_err(|e| e.to_string())?;
     }
     println!("Licence written: {}", out.display());
     print_licence(&lic);
     Ok(())
 }
 
-fn kind_name(k: Kind) -> &'static str {
-    match k {
-        Kind::Full => "full",
-        Kind::Trial => "trial",
+const REGISTRY_HEADER: &str = "issued_at,id,kind,company,vat,also_covers,valid_from,valid_until,kid,file,updates_until,machines";
+const REGISTRY_HEADER_V1: &str = "issued_at,id,kind,company,vat,also_covers,valid_from,valid_until,kid,file";
+
+/// A register started before perpetual and master licences gets the two new columns in its
+/// header (older rows simply leave them empty).
+fn upgrade_registry(reg: &Path) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(reg) else { return Ok(()) };
+    if let Some(rest) = text.strip_prefix(REGISTRY_HEADER_V1).filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) {
+        std::fs::write(reg, format!("{REGISTRY_HEADER}{rest}")).map_err(|e| format!("{}: {e}", reg.display()))?;
     }
+    Ok(())
 }
 
 fn print_licence(l: &jbj_licence::Licence) {
     println!("  id:          {}", l.id);
-    println!("  kind:        {}", kind_name(l.kind));
+    println!("  kind:        {}", l.kind.name());
     println!("  licensee:    {} ({})", l.licensee.name, l.licensee.vat);
     for c in &l.also_covers {
         println!("  also covers: {} ({})", c.name, c.vat);
     }
-    println!("  valid:       {} to {} included (Italian time)", l.valid_from, l.valid_until);
+    match (&l.valid_until, &l.updates_until) {
+        (Some(until), _) => println!("  valid:       {} to {} included (Italian time)", l.valid_from, until),
+        (None, Some(updates)) => {
+            println!("  valid:       from {} (Italian time), no end", l.valid_from);
+            println!("  updates:     versions released until {updates} included");
+        }
+        _ => println!("  valid:       from {} (Italian time), no end, every version", l.valid_from),
+    }
+    for m in &l.machines {
+        println!("  computer:    {m}");
+    }
 }
 
 fn read_app_keys(path: &Path) -> Result<Vec<PublicKey>, String> {

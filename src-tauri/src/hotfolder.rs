@@ -41,7 +41,8 @@ pub struct HotFolderSnapshot {
     pub manual_running: bool,
     /// The hot folders hold the turn: a manual job cannot start (see [`hot_holds_turn`]).
     pub manual_blocked: bool,
-    /// The licence stops the queue: "licenceExpired" | "licenceMissing" | "licenceNotYet".
+    /// The licence stops the queue: "licenceExpired" | "licenceMissing" | "licenceNotYet" |
+    /// "licenceUpdatesEnded" | "licenceOtherMachine".
     pub licence_blocked: Option<String>,
     pub active: Option<ActiveHotJob>,
     pub queue: Vec<QueuedHotFile>,
@@ -214,6 +215,8 @@ fn licence_notice_text(r: Refusal) -> &'static str {
     match r {
         Refusal::Expired => "JBJ: la licenza è scaduta. I PDF restano in questa cartella e verranno elaborati quando sarà installato il rinnovo.\r\n\r\nJBJ: the licence has expired. PDFs stay in this folder and will be processed once the renewal is installed.\r\n",
         Refusal::NotYet => "JBJ: la licenza non è ancora valida. I PDF restano in questa cartella e verranno elaborati dal primo giorno di validità.\r\n\r\nJBJ: the licence is not valid yet. PDFs stay in this folder and will be processed from its first day.\r\n",
+        Refusal::UpdatesEnded => "JBJ: questa versione è uscita dopo la fine degli aggiornamenti della licenza perpetua. I PDF restano in questa cartella: usa una versione di JBJ uscita entro quella data, o rinnova gli aggiornamenti.\r\n\r\nJBJ: this version came out after the end of the perpetual licence's updates. PDFs stay in this folder: use a JBJ version released by that date, or renew the updates.\r\n",
+        Refusal::OtherMachine => "JBJ: la licenza installata vale per un altro computer. I PDF restano in questa cartella e verranno elaborati quando sarà installata una licenza valida per questo computer.\r\n\r\nJBJ: the installed licence is for another computer. PDFs stay in this folder and will be processed once a licence valid for this computer is installed.\r\n",
         Refusal::Missing => "JBJ: nessuna licenza installata. I PDF restano in questa cartella e verranno elaborati quando sarà installata una licenza.\r\n\r\nJBJ: no licence installed. PDFs stay in this folder and will be processed once a licence is installed.\r\n",
     }
 }

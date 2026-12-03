@@ -6,6 +6,7 @@ import { ask, open } from "@tauri-apps/plugin-dialog";
 import { applyI18n, fmtDpi, fmtEdit, lang, parseNum, setLang, t } from "./i18n";
 import {
   getLicenceStatus,
+  getMachineCode,
   licenceDate,
   onLicenceChanged,
   type LicenceStatus,
@@ -321,8 +322,14 @@ const days = (n: number) => t(n === 1 ? "lic.day" : "lic.days", { n: String(n) }
 function licenceStateText(s: LicenceStatus): string {
   const l = s.licence;
   const until = l ? licenceDate(l.validUntil, lang()) : "";
+  const updates = l ? licenceDate(l.updatesUntil, lang()) : "";
   switch (s.state) {
-    case "valid": return t("lic.state.valid", { date: until });
+    case "valid":
+      if (l?.kind === "master") return t("lic.state.master");
+      if (l?.kind === "perpetual") return t(s.updatesEnded ? "lic.state.perpetualEnded" : "lic.state.perpetual", { date: updates });
+      return t("lic.state.valid", { date: until });
+    case "updatesEnded": return t("lic.state.updatesEnded", { date: updates });
+    case "otherMachine": return t("lic.state.otherMachine");
     case "expiring": return (s.days ?? 0) <= 1 ? t("lic.state.today", { date: until }) : t("lic.state.expiring", { date: until, days: days(s.days ?? 0) });
     case "expired": return t("lic.state.expired", { date: until });
     case "notYet": return t("lic.state.notYet", { date: l ? licenceDate(l.validFrom, lang()) : "", days: days(s.days ?? 0) });
@@ -344,12 +351,29 @@ function renderLicence() {
     $("licLicensee").textContent = l.licensee.name;
     $("licVat").textContent = l.licensee.vat;
     $("licAlso").textContent = l.alsoCovers.map((c) => `${c.name} (${c.vat})`).join(", ");
-    $("licValidity").textContent = t("lic.validity.value", { from: licenceDate(l.validFrom, lang()), until: licenceDate(l.validUntil, lang()) });
-    $("licId").textContent = `${l.id} · ${t(l.kind === "trial" ? "lic.kind.trial" : "lic.kind.full")}`;
+    const from = licenceDate(l.validFrom, lang());
+    $("licValidity").textContent = l.validUntil ? t("lic.validity.value", { from, until: licenceDate(l.validUntil, lang()) }) : t("lic.validity.noEnd", { from });
+    $("licId").textContent = `${l.id} · ${t(`lic.kind.${l.kind}`)}`;
   }
+  showMachineCode();
   if (s.refused.length && $("licMessage").hidden) {
     showLicenceMessage(t("lic.refused", { files: s.refused.map(([f, why]) => `${f} (${t(`lic.err.${why}`)})`).join(", ") }), true);
   }
+}
+
+/** This computer's code (asked when a master licence is issued, and by support): read once,
+ *  in the background, the first time the Licence pane is shown. */
+let machineCode: string | null | undefined;
+function showMachineCode() {
+  if (machineCode === undefined) {
+    machineCode = null;
+    void getMachineCode().then((c) => {
+      machineCode = c;
+      showMachineCode();
+    }).catch(() => undefined);
+  }
+  document.querySelectorAll<HTMLElement>("[data-lic-machine]").forEach((el) => (el.hidden = !machineCode));
+  $("licMachine").textContent = machineCode ?? "";
 }
 
 function showLicenceMessage(text: string, error: boolean) {

@@ -528,7 +528,10 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Avanzate**:
 
 ### 3.8 Licenza
 
-JBJ elabora i PDF solo con una **licenza valida**. La licenza è intestata alla tua azienda, riconosciuta dalla **partita IVA**, e vale su **tutti i computer dell’azienda**, in tutte le sedi con la stessa partita IVA. Le altre società del gruppo sono coperte solo se sono nominate nell’ordine (in quel caso le vedi elencate nella licenza). La licenza ha una **data di scadenza** e non c’è tolleranza: vale fino alla fine dell’ultimo giorno indicato, ora italiana.
+JBJ elabora i PDF solo con una **licenza valida**. La licenza è intestata alla tua azienda, riconosciuta dalla **partita IVA**, e vale su **tutti i computer dell’azienda**, in tutte le sedi con la stessa partita IVA. Le altre società del gruppo sono coperte solo se sono nominate nell’ordine (in quel caso le vedi elencate nella licenza). Ci sono due modi di acquistarla:
+
+- **licenza annuale**: ha una **data di scadenza** e non c’è tolleranza: vale fino alla fine dell’ultimo giorno indicato, ora italiana; si rinnova ogni anno;
+- **licenza perpetua**: **non scade mai** e comprende **un anno di aggiornamenti** (o il periodo scritto nella licenza). Le versioni di JBJ uscite entro la fine degli aggiornamenti funzionano per sempre; quelle uscite dopo non elaborano con quella licenza, finché non rinnovi gli aggiornamenti. La data di uscita di una versione è quella della sua pubblicazione, scritta dentro JBJ: non cambia se la stessa versione viene reinstallata o preparata di nuovo.
 
 La licenza arriva come file **`.jbjlic`** (di solito per posta elettronica). JBJ la verifica sul computer, **senza collegarsi a internet**, e non scrive nulla della licenza nei PDF elaborati.
 
@@ -546,13 +549,15 @@ Se il file è danneggiato, modificato o non emesso per JBJ, il pannello lo dice 
 
 #### Cosa mostra il pannello
 
-- **Stato**: *Valida fino al …*, *Valida fino al …: mancano N giorni* (negli ultimi 30 giorni), *Scaduta il …*, *Valida dal …* (una licenza che comincia più avanti) oppure *Nessuna licenza installata*.
-- **Intestatario**, **Partita IVA**, **Altre società** coperte, **Validità** (dal … al … compresi) e **Codice licenza**, con il tipo: *licenza annuale* o *licenza di prova*. Indica il codice quando chiedi assistenza.
+- **Stato**: *Valida fino al …*, *Valida fino al …: mancano N giorni* (negli ultimi 30 giorni), *Scaduta il …*, *Valida dal …* (una licenza che comincia più avanti) oppure *Nessuna licenza installata*. Con la licenza perpetua: *Licenza perpetua: aggiornamenti inclusi fino al …* e, finiti gli aggiornamenti, *Licenza perpetua: questa versione resta utilizzabile per sempre; gli aggiornamenti sono terminati il …*.
+- **Intestatario**, **Partita IVA**, **Altre società** coperte, **Validità** (*dal … al … compresi*, oppure *dal …, senza scadenza* per la licenza perpetua) e **Codice licenza**, con il tipo: *licenza annuale*, *licenza perpetua* o *licenza di prova*. Indica il codice quando chiedi assistenza.
+- **Codice computer**: un codice come `4DC4-F2EA-71D7-F340` che identifica questo computer senza rivelare nulla di lui. Serve solo se l’assistenza te lo chiede.
 
 #### Rinnovo, licenza di prova e scadenza
 
 - **Rinnovo**: installa il nuovo file appena lo ricevi, anche prima della scadenza. JBJ continua a usare la licenza in corso e passa da solo alla nuova dal suo primo giorno di validità. Non serve riavviare JBJ e non serve accettare di nuovo il contratto.
 - **Licenza di prova**: si installa come le altre, ha una durata breve e la finestra principale ricorda fino a quando vale.
+- **Licenza perpetua e nuove versioni**: se installi una versione di JBJ uscita dopo la fine degli aggiornamenti, JBJ **si apre ma non elabora**, e in alto compare *Questa versione di JBJ non è coperta dalla licenza perpetua (aggiornamenti fino al …)*. Hai due strade: reinstallare una versione uscita entro quella data (continua a funzionare per sempre) oppure rinnovare gli aggiornamenti e installare il nuovo file di licenza. Gli Hot Folder si comportano come dopo una scadenza (vedi sotto).
 - **Ultimi 30 giorni**: in alto nella finestra principale compare *La licenza scade il … (fra N giorni)*. Fai clic sull’avviso per aprire il pannello Licenza.
 - **Dopo la scadenza** (o senza licenza) JBJ **si apre ma non elabora**:
   - puoi ancora aprire e analizzare i PDF, cambiare le impostazioni e leggere la guida, ma **Avvia** resta spento e in alto compare *Licenza scaduta il …*;

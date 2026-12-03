@@ -525,7 +525,10 @@ Open **Settings** (`⌘,` / `Ctrl+,`) and select the **Advanced** pane:
 
 ### 3.8 Licence
 
-JBJ processes PDFs only with a **valid licence**. The licence is issued to your company, identified by its **VAT number**, and is valid on **all the company's computers**, at all sites with the same VAT number. Other companies in the group are covered only if they are named in the order (in that case you see them listed in the licence). The licence has an **expiry date** and there is no grace period: it is valid until the end of the last day shown, Italian time.
+JBJ processes PDFs only with a **valid licence**. The licence is issued to your company, identified by its **VAT number**, and is valid on **all the company's computers**, at all sites with the same VAT number. Other companies in the group are covered only if they are named in the order (in that case you see them listed in the licence). There are two ways to buy it:
+
+- **annual licence**: it has an **expiry date** and there is no grace period: it is valid until the end of the last day shown, Italian time; it is renewed every year;
+- **perpetual licence**: it **never expires** and includes **one year of updates** (or the period written in the licence). The JBJ versions released by the end of the updates work for good; versions released later do not process with that licence until you renew the updates. A version's release date is the date it was published, written inside JBJ: it does not change if the same version is reinstalled or built again.
 
 The licence comes as a **`.jbjlic`** file (usually by email). JBJ checks it on the computer, **without connecting to the internet**, and writes nothing about the licence into the processed PDFs.
 
@@ -543,13 +546,15 @@ If the file is damaged, modified or not issued for JBJ, the pane says so in red 
 
 #### What the pane shows
 
-- **Status**: *Valid until …*, *Valid until …: N days left* (in the last 30 days), *Expired on …*, *Valid from …* (a licence that starts later) or *No licence installed*.
-- **Licensee**, **VAT number**, **Other companies** covered, **Validity** (from … to … inclusive) and **Licence code**, with the type: *annual licence* or *trial licence*. Quote the code when you ask for support.
+- **Status**: *Valid until …*, *Valid until …: N days left* (in the last 30 days), *Expired on …*, *Valid from …* (a licence that starts later) or *No licence installed*. With a perpetual licence: *Perpetual licence: updates included until …* and, once the updates are over, *Perpetual licence: this version stays usable for good; updates ended on …*.
+- **Licensee**, **VAT number**, **Other companies** covered, **Validity** (*from … to … inclusive*, or *from …, no end* for the perpetual licence) and **Licence code**, with the type: *annual licence*, *perpetual licence* or *trial licence*. Quote the code when you ask for support.
+- **Computer code**: a code such as `4DC4-F2EA-71D7-F340` that identifies this computer without revealing anything about it. You only need it if support asks for it.
 
 #### Renewal, trial licence and expiry
 
 - **Renewal**: install the new file as soon as you receive it, even before expiry. JBJ keeps using the current licence and switches to the new one by itself from its first day of validity. There is no need to restart JBJ and no need to accept the agreement again.
 - **Trial licence**: it is installed like the others, lasts a short time, and the main window reminds you until when it is valid.
+- **Perpetual licence and new versions**: if you install a JBJ version released after the end of the updates, JBJ **opens but does not process**, and *This version of JBJ is not covered by the perpetual licence (updates until …)* appears at the top. You have two options: reinstall a version released by that date (it keeps working for good), or renew the updates and install the new licence file. Hot Folders behave as after expiry (see below).
 - **Last 30 days**: at the top of the main window *The licence expires on … (in N days)* appears. Click the notice to open the Licence pane.
 - **After expiry** (or without a licence) JBJ **opens but does not process**:
   - you can still open and analyse PDFs, change the settings and read the guide, but **Start** stays disabled and *Licence expired on …* appears at the top;

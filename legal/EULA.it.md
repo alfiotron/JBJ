@@ -12,11 +12,14 @@ Leggi con attenzione questo contratto prima di usare JBJ. Facendo clic su **Acce
 - **Software**: il programma JBJ, in ogni sua versione e aggiornamento, con la guida e ogni altro materiale fornito insieme.
 - **Ordine**: l’offerta accettata, la conferma d’ordine o la fattura che indica il Licenziatario, il periodo di validità e il corrispettivo.
 - **File di licenza**: il file firmato digitalmente dal Licenziante (estensione `.jbjlic`) che riporta ragione sociale e partita IVA del Licenziatario, le eventuali altre società coperte e il periodo di validità, e che abilita il Software a elaborare i PDF.
+- **Licenza annuale**: una licenza a tempo, valida per il periodo indicato nell’Ordine e nel File di licenza.
+- **Licenza perpetua**: una licenza senza scadenza per le versioni del Software pubblicate fino all’ultimo giorno del Periodo di aggiornamento.
+- **Periodo di aggiornamento**: per la Licenza perpetua, il periodo indicato nel File di licenza (di norma un anno dal primo giorno di validità) in cui le nuove versioni del Software pubblicate sono comprese nella licenza.
 - **Licenza di prova**: una licenza gratuita di breve durata concessa per valutare il Software.
 
 ## 2. Oggetto della licenza
 
-Il Licenziante concede al Licenziatario una licenza d’uso del Software **non esclusiva, non trasferibile e non sublicenziabile**, per il periodo indicato nell’Ordine e nel File di licenza, per l’uso nella propria attività professionale.
+Il Licenziante concede al Licenziatario una licenza d’uso del Software **non esclusiva, non trasferibile e non sublicenziabile**, per il periodo indicato nell’Ordine e nel File di licenza oppure, per la Licenza perpetua, senza limiti di tempo alle condizioni dell’articolo 3, per l’uso nella propria attività professionale.
 
 La licenza vale per l’azienda: gli Utenti autorizzati possono installare e usare il Software su **tutti i computer del Licenziatario**, in tutte le sue sedi con la stessa partita IVA. Società diverse, anche dello stesso gruppo (controllate, collegate, consociate), sono coperte solo se nominate nell’Ordine. Il Licenziatario può elaborare con il Software i PDF dei propri clienti.
 
@@ -24,7 +27,9 @@ Il Software è concesso in licenza, non venduto. Tutto ciò che non è espressam
 
 ## 3. Durata, rinnovo e scadenza
 
-La licenza vale dal primo all’ultimo giorno indicati nel File di licenza, **entrambi compresi, secondo l’ora italiana**. Non è previsto alcun periodo di tolleranza dopo la scadenza.
+La Licenza annuale e la Licenza di prova valgono dal primo all’ultimo giorno indicati nel File di licenza, **entrambi compresi, secondo l’ora italiana**. Non è previsto alcun periodo di tolleranza dopo la scadenza.
+
+La **Licenza perpetua** vale dal primo giorno indicato nel File di licenza e **non ha scadenza**. Copre le versioni del Software pubblicate fino all’ultimo giorno del Periodo di aggiornamento, compreso, secondo l’ora italiana: il Licenziatario può usarle senza limiti di tempo. Le versioni pubblicate dopo la fine del Periodo di aggiornamento non elaborano i PDF con quel File di licenza; il Periodo di aggiornamento può essere rinnovato alle condizioni indicate nell’Ordine. I due paragrafi seguenti, sulla scadenza e sul rinnovo, riguardano la Licenza annuale e la Licenza di prova.
 
 Alla scadenza, senza rinnovo, il Software **continua ad aprirsi ma smette di elaborare i PDF**, sia nel lavoro manuale sia negli Hot Folder: restano disponibili l’apertura e l’analisi dei file, le impostazioni, la guida e l’installazione di una nuova licenza. Un PDF la cui elaborazione è già iniziata viene completato. I PDF in attesa negli Hot Folder restano nella cartella di ingresso e vengono elaborati quando è installata una licenza valida.
 
@@ -34,7 +39,7 @@ Il Software verifica la licenza usando la data e l’ora del computer. Alterarle
 
 ## 4. Corrispettivo e licenza di prova
 
-Il corrispettivo, le modalità e i tempi di pagamento sono indicati nell’Ordine. Il File di licenza annuale è consegnato al pagamento; prima del saldo il Licenziante può consegnare un File di licenza provvisorio di durata limitata.
+Il corrispettivo, le modalità e i tempi di pagamento sono indicati nell’Ordine. Il File di licenza, annuale o perpetua, è consegnato al pagamento; prima del saldo il Licenziante può consegnare un File di licenza provvisorio di durata limitata.
 
 La **Licenza di prova** è gratuita, ha la durata scritta nel suo File di licenza e serve a valutare il Software. Per la Licenza di prova non vale la garanzia dell’articolo 10 e il Licenziante non risponde di alcun danno, salvo dolo o colpa grave.
 
@@ -70,7 +75,7 @@ Il Licenziante conserva un registro delle licenze emesse (ragione sociale, parti
 
 ## 9. Aggiornamenti e assistenza
 
-Aggiornamenti e assistenza sono forniti alle condizioni indicate nell’Ordine. Senza un accordo specifico il Licenziante non è obbligato a fornirli. Gli aggiornamenti sono regolati da questo contratto, o dalla versione del contratto che li accompagna.
+Aggiornamenti e assistenza sono forniti alle condizioni indicate nell’Ordine. Con la Licenza perpetua, le versioni pubblicate durante il Periodo di aggiornamento sono comprese nella licenza. Senza un accordo specifico il Licenziante non è obbligato a fornirli. Gli aggiornamenti sono regolati da questo contratto, o dalla versione del contratto che li accompagna.
 
 ## 10. Garanzia
 

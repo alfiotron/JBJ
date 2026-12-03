@@ -7,8 +7,14 @@
 //! ```
 //!
 //! A licence belongs to a company (identified by its VAT number), may name other companies
-//! of the same group, and is valid from 00:00 of `validFrom` to the end of `validUntil`
-//! (Italian time, both included). There is no grace period: the end is the end.
+//! of the same group, and starts at 00:00 of `validFrom` (Italian time). Its kind decides the end:
+//!
+//! - `full` (annual) and `trial`: valid to the end of `validUntil` (Italian time, included);
+//!   there is no grace period: the end is the end;
+//! - `perpetual`: no end, for the JBJ versions released up to the end of `updatesUntil` (one year
+//!   of updates by default); a later version refuses it, the earlier ones keep working forever;
+//! - `master`: no end, every version, only on the computers listed in `machines` (codes from
+//!   [`machine_code`]): the licensor's own development licence.
 //!
 //! Shared by the app (verification only) and the generator (`sign` feature), so the two can
 //! never disagree on the format.
@@ -17,6 +23,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Payload format understood by this build.
 pub const FORMAT: u32 = 1;
@@ -49,6 +56,21 @@ pub enum Kind {
     Full,
     /// Evaluation licence (short validity, no warranty).
     Trial,
+    /// Bought once: no end, for the versions released up to `updatesUntil`.
+    Perpetual,
+    /// The licensor's development licence: no end, every version, listed computers only.
+    Master,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Full => "full",
+            Kind::Trial => "trial",
+            Kind::Perpetual => "perpetual",
+            Kind::Master => "master",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -68,11 +90,46 @@ pub struct Licence {
     /// First day of validity (`YYYY-MM-DD`, Italian time), as written in the order.
     pub valid_from: String,
     /// Last day of validity (`YYYY-MM-DD`, Italian time, included), as written in the order.
-    pub valid_until: String,
+    /// `full` and `trial` only: perpetual and master licences have no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
     /// 00:00 of `valid_from` in Rome (seconds since the epoch, UTC).
     pub starts_at: i64,
-    /// 00:00 of the day after `valid_until` in Rome (exclusive end).
-    pub expires_at: i64,
+    /// 00:00 of the day after `valid_until` in Rome (exclusive end); `full` and `trial` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// `perpetual` only: the last day (`YYYY-MM-DD`, Italian time, included) of the updates
+    /// covered: JBJ versions released after it refuse the licence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates_until: Option<String>,
+    /// `master` only: the computers it works on ([`machine_code`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+}
+
+impl Licence {
+    /// Exclusive end of validity; perpetual and master licences never end.
+    pub fn end(&self) -> i64 {
+        self.expires_at.unwrap_or(i64::MAX)
+    }
+
+    /// `perpetual`: 00:00 (Rome) of the day after `updatesUntil`; versions released from then on
+    /// are not covered.
+    pub fn updates_end(&self) -> Option<i64> {
+        self.updates_until.as_deref().and_then(parse_date).map(|d| rome_midnight(next_day(d)))
+    }
+}
+
+/// How a licence ends, given when it is made: `full` / `trial` → [`End::Until`],
+/// `perpetual` → [`End::UpdatesUntil`], `master` → [`End::Machines`].
+#[derive(Clone, Debug)]
+pub enum End {
+    /// Last day of validity (`YYYY-MM-DD`, included).
+    Until(String),
+    /// No end; last day of the updates covered (`YYYY-MM-DD`, included).
+    UpdatesUntil(String),
+    /// No end; the computers it works on.
+    Machines(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -166,22 +223,48 @@ pub fn check(lic: &Licence) -> Result<(), Error> {
         return Err(Error::Inconsistent("company without name or VAT number"));
     }
     let from = parse_date(&lic.valid_from).ok_or(Error::Inconsistent("validFrom is not a date"))?;
-    let until = parse_date(&lic.valid_until).ok_or(Error::Inconsistent("validUntil is not a date"))?;
-    if lic.starts_at != rome_midnight(from) || lic.expires_at != rome_midnight(next_day(until)) {
+    if lic.starts_at != rome_midnight(from) {
         return Err(Error::Inconsistent("dates and times differ"));
     }
-    if lic.expires_at <= lic.starts_at {
-        return Err(Error::Inconsistent("ends before it starts"));
+    match lic.kind {
+        Kind::Full | Kind::Trial => {
+            let until = lic.valid_until.as_deref().and_then(parse_date).ok_or(Error::Inconsistent("validUntil is missing or not a date"))?;
+            if lic.expires_at != Some(rome_midnight(next_day(until))) {
+                return Err(Error::Inconsistent("dates and times differ"));
+            }
+            if lic.end() <= lic.starts_at {
+                return Err(Error::Inconsistent("ends before it starts"));
+            }
+            if lic.updates_until.is_some() || !lic.machines.is_empty() {
+                return Err(Error::Inconsistent("fields of another kind of licence"));
+            }
+        }
+        Kind::Perpetual => {
+            let updates = lic.updates_until.as_deref().and_then(parse_date).ok_or(Error::Inconsistent("updatesUntil is missing or not a date"))?;
+            if updates < from {
+                return Err(Error::Inconsistent("updates end before the licence starts"));
+            }
+            if lic.valid_until.is_some() || lic.expires_at.is_some() || !lic.machines.is_empty() {
+                return Err(Error::Inconsistent("fields of another kind of licence"));
+            }
+        }
+        Kind::Master => {
+            if lic.machines.is_empty() || !lic.machines.iter().all(|m| is_machine_code(m)) {
+                return Err(Error::Inconsistent("a master licence needs valid computer codes"));
+            }
+            if lic.valid_until.is_some() || lic.expires_at.is_some() || lic.updates_until.is_some() {
+                return Err(Error::Inconsistent("fields of another kind of licence"));
+            }
+        }
     }
     Ok(())
 }
 
-/// Builds a licence for the given days (Italian time, both included).
-#[allow(clippy::too_many_arguments)]
-pub fn new_licence(id: &str, kind: Kind, licensee: Company, also_covers: Vec<Company>, valid_from: &str, valid_until: &str, issued_at: i64) -> Result<Licence, Error> {
+/// Builds a licence starting on `valid_from` (Italian time) and ending as `end` says, which
+/// must suit the kind (see [`End`]).
+pub fn new_licence(id: &str, kind: Kind, licensee: Company, also_covers: Vec<Company>, valid_from: &str, end: End, issued_at: i64) -> Result<Licence, Error> {
     let from = parse_date(valid_from).ok_or(Error::Inconsistent("validFrom is not a date (YYYY-MM-DD)"))?;
-    let until = parse_date(valid_until).ok_or(Error::Inconsistent("validUntil is not a date (YYYY-MM-DD)"))?;
-    let lic = Licence {
+    let mut lic = Licence {
         format: FORMAT,
         id: id.trim().to_string(),
         kind,
@@ -189,12 +272,37 @@ pub fn new_licence(id: &str, kind: Kind, licensee: Company, also_covers: Vec<Com
         also_covers,
         issued_at,
         valid_from: format_date(from),
-        valid_until: format_date(until),
+        valid_until: None,
         starts_at: rome_midnight(from),
-        expires_at: rome_midnight(next_day(until)),
+        expires_at: None,
+        updates_until: None,
+        machines: Vec::new(),
     };
+    match end {
+        End::Until(until) => {
+            let until = parse_date(&until).ok_or(Error::Inconsistent("validUntil is not a date (YYYY-MM-DD)"))?;
+            lic.valid_until = Some(format_date(until));
+            lic.expires_at = Some(rome_midnight(next_day(until)));
+        }
+        End::UpdatesUntil(updates) => {
+            let updates = parse_date(&updates).ok_or(Error::Inconsistent("updatesUntil is not a date (YYYY-MM-DD)"))?;
+            lic.updates_until = Some(format_date(updates));
+        }
+        End::Machines(machines) => lic.machines = machines.iter().map(|m| m.trim().to_ascii_uppercase()).collect(),
+    }
     check(&lic)?;
     Ok(lic)
+}
+
+/// The day before the same date one year later: the last day of one year of updates
+/// starting on `from` (2026-12-02 → 2027-12-01).
+pub fn one_year_later(from: &str) -> Option<String> {
+    let (y, m, d) = parse_date(from)?;
+    if d > days_in_month(y + 1, m) {
+        // from 29 February: the anniversary is 1 March, so the year ends on 28 February
+        return Some(format_date((y + 1, m, days_in_month(y + 1, m))));
+    }
+    Some(format_date(prev_day((y + 1, m, d))))
 }
 
 /// Signs a licence (generator only).
@@ -222,20 +330,113 @@ pub enum State {
 pub fn state_at(lic: &Licence, now: i64) -> State {
     if now < lic.starts_at {
         State::NotYet
-    } else if now < lic.expires_at {
+    } else if now < lic.end() {
         State::Valid
     } else {
         State::Expired
     }
 }
 
-/// The licence that decides: a valid one ending last; else the next one to start; else the
-/// one that expired last (for the message).
+/// The licence that decides: a valid one ending last (a perpetual or master licence never
+/// ends); else the next one to start; else the one that expired last (for the message).
 pub fn best(lics: &[Licence], now: i64) -> Option<&Licence> {
-    let valid = lics.iter().filter(|l| state_at(l, now) == State::Valid).max_by_key(|l| (l.expires_at, l.issued_at));
+    let valid = lics.iter().filter(|l| state_at(l, now) == State::Valid).max_by_key(|l| (l.end(), l.issued_at));
     let next = || lics.iter().filter(|l| state_at(l, now) == State::NotYet).min_by_key(|l| l.starts_at);
-    let last = || lics.iter().max_by_key(|l| (l.expires_at, l.issued_at));
+    let last = || lics.iter().max_by_key(|l| (l.end(), l.issued_at));
     valid.or_else(next).or_else(last)
+}
+
+/// Why a licence, valid in time, does not cover this copy of JBJ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncovered {
+    /// Perpetual licence: this version was built after the end of its updates.
+    NewerVersion,
+    /// Master licence for other computers.
+    OtherMachine,
+}
+
+/// Whether a licence covers this copy of JBJ: released at `release_time` (seconds, UTC; pass
+/// `i64::MAX` when unknown, so that no perpetual licence covers it), running on the computer
+/// with code `machine`.
+pub fn covers(lic: &Licence, release_time: i64, machine: Option<&str>) -> Result<(), Uncovered> {
+    match lic.kind {
+        Kind::Perpetual if lic.updates_end().is_some_and(|end| release_time >= end) => Err(Uncovered::NewerVersion),
+        Kind::Master if !machine.is_some_and(|m| lic.machines.iter().any(|x| x.eq_ignore_ascii_case(m))) => Err(Uncovered::OtherMachine),
+        _ => Ok(()),
+    }
+}
+
+// ───────────────────────────── computer code ─────────────────────────────
+
+/// The code of this computer for master licences: `XXXX-XXXX-XXXX-XXXX`, derived (one-way)
+/// from the system's own identifier (macOS hardware UUID, Windows MachineGuid, Linux
+/// machine-id), so it says nothing about the computer. None when the identifier is unreadable.
+pub fn machine_code() -> Option<String> {
+    system_machine_id().map(|raw| machine_code_from(&raw))
+}
+
+/// The code for a system identifier (see [`machine_code`]).
+pub fn machine_code_from(raw: &str) -> String {
+    let digest = Sha256::new().chain_update(b"JBJ-MACHINE-v1\0").chain_update(raw.trim().to_ascii_lowercase().as_bytes()).finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02X}")).collect();
+    format!("{}-{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12], &hex[12..16])
+}
+
+/// `XXXX-XXXX-XXXX-XXXX`, upper-case hexadecimal.
+pub fn is_machine_code(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 4 && parts.iter().all(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)))
+}
+
+fn system_machine_id() -> Option<String> {
+    let id = if cfg!(target_os = "macos") {
+        // "IOPlatformUUID" = "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+        run("/usr/sbin/ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])?.lines().find(|l| l.contains("\"IOPlatformUUID\"")).and_then(|l| l.rsplit('"').nth(1)).map(str::to_string)
+    } else if cfg!(windows) {
+        // MachineGuid    REG_SZ    xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+        // the system's own reg.exe by full path: never a program found in the PATH
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| r"C:\Windows".into());
+        let reg = root.join("System32").join("reg.exe");
+        run(reg.to_str()?, &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid", "/reg:64"])?.lines().find(|l| l.contains("MachineGuid")).and_then(|l| l.split_whitespace().last()).map(str::to_string)
+    } else {
+        // the first identifier that is really there (a fresh image may hold an empty one)
+        ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().filter_map(|p| std::fs::read_to_string(p).ok()).map(|t| t.trim().to_string()).find(|t| t.len() >= 16 && t != "uninitialized")
+    }?;
+    let id = id.trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Output of a system command given by full path, or None if it fails or takes more than
+/// two seconds (a stuck tool must never stop the licence check).
+fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    let mut c = std::process::Command::new(cmd);
+    c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing from the app
+    }
+    let mut child = c.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.take(64 * 1024).read_to_end(&mut out).ok().map(|_| out)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    reader.join().ok()?.map(|o| String::from_utf8_lossy(&o).into_owned())
 }
 
 // ───────────────────────────── Italian dates ─────────────────────────────
@@ -266,6 +467,16 @@ fn days_in_month(y: i32, m: u32) -> u32 {
         4 | 6 | 9 | 11 => 30,
         _ if is_leap(y) => 29,
         _ => 28,
+    }
+}
+
+fn prev_day((y, m, d): (i32, u32, u32)) -> (i32, u32, u32) {
+    if d > 1 {
+        (y, m, d - 1)
+    } else if m > 1 {
+        (y, m - 1, days_in_month(y, m - 1))
+    } else {
+        (y - 1, 12, 31)
     }
 }
 
@@ -342,7 +553,7 @@ mod tests {
             Company { name: "Tipografia Rossi S.r.l.".into(), vat: "IT01234567890".into() },
             vec![],
             "2026-12-01",
-            "2027-11-30",
+            End::Until("2027-11-30".into()),
             1_796_000_000,
         )
         .unwrap()
@@ -352,7 +563,7 @@ mod tests {
     fn validity_includes_the_last_day_until_midnight_in_rome() {
         let l = sample();
         let end = rome_midnight((2027, 12, 1));
-        assert_eq!(l.expires_at, end);
+        assert_eq!(l.expires_at, Some(end));
         assert_eq!(state_at(&l, end - 1), State::Valid);
         assert_eq!(state_at(&l, end), State::Expired);
         assert_eq!(state_at(&l, l.starts_at - 1), State::NotYet);
@@ -361,24 +572,77 @@ mod tests {
     #[test]
     fn best_prefers_the_valid_licence_ending_last() {
         let a = sample();
-        let mut b = new_licence("JBJ-2027-0002", Kind::Full, a.licensee.clone(), vec![], "2027-12-01", "2028-11-30", 1_820_000_000).unwrap();
+        let mut b = new_licence("JBJ-2027-0002", Kind::Full, a.licensee.clone(), vec![], "2027-12-01", End::Until("2028-11-30".into()), 1_820_000_000).unwrap();
         let now = a.starts_at + 10;
         assert_eq!(best(&[a.clone(), b.clone()], now).unwrap().id, a.id, "renewal not started yet");
         assert_eq!(best(&[a.clone(), b.clone()], b.starts_at + 10).unwrap().id, b.id);
-        b.expires_at = a.expires_at - 1; // pretend
-        assert_eq!(best(&[a.clone()], a.expires_at + 5).unwrap().id, a.id, "expired: still the one to show");
+        b.expires_at = Some(a.end() - 1); // pretend
+        assert_eq!(best(std::slice::from_ref(&a), a.end() + 5).unwrap().id, a.id, "expired: still the one to show");
         assert!(best(&[], now).is_none());
     }
 
     #[test]
     fn inconsistent_fields_are_refused() {
         let mut l = sample();
-        l.expires_at += 3_600;
+        l.expires_at = Some(l.end() + 3_600);
         assert!(matches!(check(&l), Err(Error::Inconsistent(_))));
         let mut l = sample();
         l.licensee.vat = " ".into();
         assert!(matches!(check(&l), Err(Error::Inconsistent(_))));
-        assert!(new_licence("x", Kind::Trial, sample().licensee, vec![], "2027-02-01", "2027-01-31", 0).is_err());
+        assert!(new_licence("x", Kind::Trial, sample().licensee, vec![], "2027-02-01", End::Until("2027-01-31".into()), 0).is_err());
+        // the end must suit the kind
+        assert!(new_licence("x", Kind::Full, sample().licensee, vec![], "2027-01-01", End::UpdatesUntil("2027-12-31".into()), 0).is_err());
+        assert!(new_licence("x", Kind::Perpetual, sample().licensee, vec![], "2027-01-01", End::Until("2027-12-31".into()), 0).is_err());
+        assert!(new_licence("x", Kind::Master, sample().licensee, vec![], "2027-01-01", End::Machines(vec![]), 0).is_err());
+        assert!(new_licence("x", Kind::Master, sample().licensee, vec![], "2027-01-01", End::Machines(vec!["nope".into()]), 0).is_err());
+        assert!(new_licence("x", Kind::Perpetual, sample().licensee, vec![], "2027-01-01", End::UpdatesUntil("2026-12-31".into()), 0).is_err());
+    }
+
+    #[test]
+    fn one_year_of_updates_ends_the_day_before() {
+        assert_eq!(one_year_later("2026-12-02").as_deref(), Some("2027-12-01"));
+        assert_eq!(one_year_later("2027-01-01").as_deref(), Some("2027-12-31"));
+        assert_eq!(one_year_later("2028-02-29").as_deref(), Some("2029-02-28"));
+        assert_eq!(prev_day((2027, 3, 1)), (2027, 2, 28));
+    }
+
+    #[test]
+    fn perpetual_never_ends_but_covers_only_versions_built_during_its_updates() {
+        let l = new_licence("JBJ-P-1", Kind::Perpetual, sample().licensee, vec![], "2026-12-02", End::UpdatesUntil("2027-12-01".into()), 1).unwrap();
+        assert_eq!(state_at(&l, i64::MAX - 1), State::Valid, "no end");
+        let updates_end = rome_midnight((2027, 12, 2));
+        assert_eq!(l.updates_end(), Some(updates_end));
+        assert_eq!(covers(&l, updates_end - 1, None), Ok(()), "built on the last day of the updates");
+        assert_eq!(covers(&l, updates_end, None), Err(Uncovered::NewerVersion));
+        assert_eq!(covers(&l, i64::MAX, None), Err(Uncovered::NewerVersion), "unknown release time: not covered");
+        // a perpetual licence wins over an annual one
+        let annual = sample();
+        assert_eq!(best(&[annual.clone(), l.clone()], annual.starts_at + 10 + DAY_TEST).unwrap().id, "JBJ-P-1");
+    }
+
+    const DAY_TEST: i64 = 400 * 86_400;
+
+    #[test]
+    fn master_works_only_on_its_computers() {
+        let code = machine_code_from("ABCDEF00-1111-2222-3333-444455556666");
+        assert!(is_machine_code(&code), "{code}");
+        assert_eq!(code, machine_code_from("  abcdef00-1111-2222-3333-444455556666\n"), "case and spaces do not matter");
+        assert_ne!(code, machine_code_from("ABCDEF00-1111-2222-3333-444455556667"));
+        let l = new_licence("JBJ-M-1", Kind::Master, sample().licensee, vec![], "2026-12-02", End::Machines(vec![code.to_lowercase()]), 1).unwrap();
+        assert_eq!(l.machines, vec![code.clone()], "codes stored in upper case");
+        assert_eq!(covers(&l, i64::MAX, Some(&code)), Ok(()), "every version");
+        assert_eq!(covers(&l, 0, Some("0000-0000-0000-0000")), Err(Uncovered::OtherMachine));
+        assert_eq!(covers(&l, 0, None), Err(Uncovered::OtherMachine), "unknown computer");
+        assert_eq!(state_at(&l, i64::MAX - 1), State::Valid);
+    }
+
+    #[test]
+    fn this_computer_has_a_code() {
+        // on the development and CI machines the system identifier is readable
+        if let Some(code) = machine_code() {
+            assert!(is_machine_code(&code), "{code}");
+            assert_eq!(machine_code(), Some(code), "stable");
+        }
     }
 }
 
@@ -394,7 +658,7 @@ mod signed_tests {
     }
 
     fn lic() -> Licence {
-        new_licence("JBJ-T-1", Kind::Trial, Company { name: "Prova".into(), vat: "IT1".into() }, vec![Company { name: "Gruppo".into(), vat: "IT2".into() }], "2026-12-01", "2026-12-31", 1).unwrap()
+        new_licence("JBJ-T-1", Kind::Trial, Company { name: "Prova".into(), vat: "IT1".into() }, vec![Company { name: "Gruppo".into(), vat: "IT2".into() }], "2026-12-01", End::Until("2026-12-31".into()), 1).unwrap()
     }
 
     #[test]
@@ -414,5 +678,19 @@ mod signed_tests {
         assert_eq!(verify(&forged, &pks), Err(Error::BadSignature));
         assert!(matches!(verify("{}", &pks), Err(Error::Malformed(_))));
         assert_eq!(verify(&"x".repeat(MAX_LEN + 1), &pks), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn perpetual_and_master_round_trip_and_annual_files_keep_their_bytes() {
+        let (sk, pks) = keys();
+        let p = new_licence("JBJ-P", Kind::Perpetual, lic().licensee, vec![], "2026-12-02", End::UpdatesUntil("2027-12-01".into()), 1).unwrap();
+        assert_eq!(verify(&sign(&p, "t1", &sk).unwrap(), &pks).unwrap(), p);
+        let m = new_licence("JBJ-M", Kind::Master, lic().licensee, vec![], "2026-12-02", End::Machines(vec!["0123-4567-89AB-CDEF".into()]), 1).unwrap();
+        assert_eq!(verify(&sign(&m, "t1", &sk).unwrap(), &pks).unwrap(), m);
+        // an annual payload written by the first version of the format (no new fields) still verifies
+        let text = sign(&lic(), "t1", &sk).unwrap();
+        let env: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let payload = String::from_utf8(B64.decode(env["payload"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(payload.contains("\"validUntil\":\"2026-12-31\"") && payload.contains("\"expiresAt\":") && !payload.contains("updatesUntil") && !payload.contains("machines"));
     }
 }
