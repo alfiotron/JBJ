@@ -224,7 +224,7 @@ fn conforming_pdf_is_copied_byte_for_byte_and_same_names_are_numbered() {
         assert_eq!(std::fs::read(r.join("DONE").join(n)).unwrap(), original);
     }
     let snap = h.engine.snapshot();
-    assert_eq!(snap.history[0].pdf.as_deref(), Some(r.join("OUT/Libro (2).pdf").display().to_string().as_str()));
+    assert_eq!(snap.history[0].pdf.as_deref().map(Path::new), Some(r.join("OUT/Libro (2).pdf").as_path()));
     assert!(names(&r.join("IN")).is_empty(), "staging folder removed: {:?}", names(&r.join("IN")));
     h.engine.shutdown(Duration::from_secs(10));
 }
@@ -246,7 +246,7 @@ fn unsupported_jbig2_page_goes_to_warning_with_its_log() {
     assert_eq!(names(&r.join("DONE")), ["Libro.pdf"]);
     let log = std::fs::read_to_string(r.join("WARNING/Libro.log")).unwrap();
     assert!(log.contains("Pagina 1:") && log.contains("JBIG2") && log.contains("JOB start"), "{log}");
-    assert_eq!(e.log.as_deref(), Some(r.join("WARNING/Libro.log").display().to_string().as_str()));
+    assert_eq!(e.log.as_deref().map(Path::new), Some(r.join("WARNING/Libro.log").as_path()));
     h.engine.shutdown(Duration::from_secs(10));
 }
 
@@ -271,7 +271,7 @@ fn encrypted_and_corrupt_pdfs_go_to_error_numbered_in_pairs() {
     assert_eq!(std::fs::read(r.join("ERROR/Libro.pdf")).unwrap(), std::fs::read(&enc).unwrap(), "the source, unchanged");
     let log = std::fs::read_to_string(r.join("ERROR/Libro.log")).unwrap();
     assert!(log.contains("cifrato") && log.contains("encrypted"), "{log}");
-    assert_eq!(snap.history[0].pdf.as_deref(), Some(r.join("ERROR/Libro (2).pdf").display().to_string().as_str()));
+    assert_eq!(snap.history[0].pdf.as_deref().map(Path::new), Some(r.join("ERROR/Libro (2).pdf").as_path()));
     h.engine.shutdown(Duration::from_secs(10));
 }
 
