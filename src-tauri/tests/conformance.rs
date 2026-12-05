@@ -589,13 +589,6 @@ fn coloured_stencil_printed_black_is_an_image_failure() {
     let black = Variant { stencil_fill: Some("0 g"), ..Default::default() };
     match verify(&fixture_with(red, black), true) {
         Err(ConformanceError::Failed(f)) => {
-            if let Some((a, b, _)) = f.debug_images.as_ref() {
-                for (n, im) in [("a", a), ("b", b)] {
-                    let mut v = format!("P5\n{} {}\n255\n", im.width, im.height).into_bytes();
-                    v.extend_from_slice(&im.pixels);
-                    std::fs::write(format!("/tmp/jbj_dbg_{n}_{}.pgm", f.detail.len()), v).unwrap();
-                }
-            }
             assert_eq!(f.kind, ConformanceFailureKind::Image, "{}", f.detail);
             assert!(f.detail.contains("lost its colour"), "{}", f.detail);
         }
