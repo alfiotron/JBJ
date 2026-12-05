@@ -55,7 +55,7 @@ fn samples(dir: &Path) -> Vec<Sample> {
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")))
         .collect();
     books.sort();
-    let opts = ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false };
+    let opts = ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false, jbig2: false };
     let mut out = Vec::new();
     for book in books {
         let name: String = book.file_stem().unwrap().to_string_lossy().chars().filter(|c| c.is_alphanumeric()).take(24).collect();

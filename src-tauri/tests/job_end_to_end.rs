@@ -3016,7 +3016,7 @@ fn grayscale_skips_continuous_photo_and_applies_blacks_with_overprint() {
     assert!(stream_text.contains(&format!("{g} g /JBJ_Norm_1 Do")), "{stream_text}");
     assert!(stream_text.contains(&format!("0 0 0 {k} k /JBJ_Op_1 Do")), "{stream_text}");
     assert!(stream_text.contains("/OpCal Do") && !stream_text.contains("JBJ_OpCal"), "calibrated gray in overprint untouched: {stream_text}");
-    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: true, rewrite_black: true, device_gray: true };
+    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: true, rewrite_black: true, device_gray: true, jbig2: false };
     let scanned = jbj_lib::pdf::scan::scan(&jbj_lib::pdf::scan::load(&input).unwrap(), &opts, |_, _| {}).unwrap();
     assert_eq!(scanned.calibrated_gray_overprint, 1);
 }
@@ -3279,7 +3279,7 @@ fn icc_gray_split(name: &str, profile: Vec<u8>) -> (jbj_lib::job::Summary, Strin
     s.device_gray = true;
     s.conformance_check = true;
     let sum = run(JobInput { input: input.clone(), output: output.clone(), settings: &s, copy_if_unchanged: false }, &AtomicBool::new(false), &Log::none(), &|_| {}).unwrap();
-    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: false, rewrite_black: false, device_gray: true };
+    let opts = jbj_lib::pdf::scan::ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: true, remove_outside_trim: true, grayscale: true, lighten_solid_blacks: false, rewrite_black: false, device_gray: true, jbig2: false };
     let scanned = jbj_lib::pdf::scan::scan(&jbj_lib::pdf::scan::load(&input).unwrap(), &opts, |_, _| {}).unwrap();
 
     let out = Document::load(&output).unwrap();

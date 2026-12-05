@@ -6,7 +6,7 @@ The conformance check uses the standard *Foxit* fonts extracted from PDFium (Cop
 
 The JBJ window is drawn by the operating system's web engine (WebKit on macOS, WebView2 on Windows, WebKitGTK on Linux). On Linux JBJ also uses the libraries already installed in the system (GTK, WebKitGTK, D-Bus, libappindicator), linked dynamically: they are part of the operating system, under their own licences, and are not distributed with JBJ.
 
-List generated automatically by `scripts/third-party-licenses.mjs` (416 components). Many components are distributed under a choice of two licences (for example “MIT OR Apache-2.0”): both texts are included.
+List generated automatically by `scripts/third-party-licenses.mjs` (418 components). Many components are distributed under a choice of two licences (for example “MIT OR Apache-2.0”): both texts are included.
 
 ### Included components
 
@@ -167,9 +167,11 @@ List generated automatically by `scripts/third-party-licenses.mjs` (416 componen
 | hashbrown | 0.17.2 | Rust | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hayro | 0.9.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-ccitt | 0.5.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-ccitt | 0.5.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-cmap | 0.1.1 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-font | 0.5.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-interpret | 0.9.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
+| hayro-jbig2 | 0.4.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-jbig2 | 0.4.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-jpeg2000 | 0.5.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
 | hayro-postscript | 0.2.0 | Rust | Apache-2.0 OR MIT | https://github.com/LaurenzV/hayro |
@@ -2400,7 +2402,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-**hayro 0.9.0 (LICENSE-MIT), hayro-ccitt 0.5.0 (LICENSE-MIT), hayro-cmap 0.1.1 (LICENSE-MIT), hayro-font 0.5.0 (LICENSE-MIT), hayro-interpret 0.9.0 (LICENSE-MIT), hayro-jbig2 0.4.0 (LICENSE-MIT), hayro-jpeg2000 0.5.0 (LICENSE-MIT), hayro-postscript 0.2.0 (LICENSE-MIT), hayro-syntax 0.9.0 (LICENSE-MIT)**
+**hayro 0.9.0 (LICENSE-MIT), hayro-ccitt 0.5.0 (LICENSE-MIT), hayro-ccitt 0.5.0 (LICENSE-MIT), hayro-cmap 0.1.1 (LICENSE-MIT), hayro-font 0.5.0 (LICENSE-MIT), hayro-interpret 0.9.0 (LICENSE-MIT), hayro-jbig2 0.4.0 (LICENSE-MIT), hayro-jbig2 0.4.0 (LICENSE-MIT), hayro-jpeg2000 0.5.0 (LICENSE-MIT), hayro-postscript 0.2.0 (LICENSE-MIT), hayro-syntax 0.9.0 (LICENSE-MIT)**
 
 ```text
 Copyright (c) The Hayro Authors

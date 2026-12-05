@@ -9,6 +9,7 @@
 use super::colorspace::{self, ColorSpaceInfo};
 use crate::imaging::tiff::Bitmap;
 use lopdf::{Dictionary, Document, Object, Stream};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug)]
 pub enum ExtractError {
@@ -81,11 +82,14 @@ pub fn unsupported_pixel_format(
     bits: u8,
     cs: Option<&ColorSpaceInfo>,
 ) -> Option<String> {
-    unsupported_pixel_format_with_mask(doc, d, bitmap, is_stencil, bits, cs, false)
+    unsupported_pixel_format_with_mask(doc, d, bitmap, is_stencil, bits, cs, false, false)
 }
 
 /// As [`unsupported_pixel_format`]; `mask_follows_ink` accepts a `/Mask` that [`mask_follows_ink`]
-/// recognised (it is rebuilt from the new pixels).
+/// recognised (it is rebuilt from the new pixels); `jbig2` (the setting) accepts a 1-bit,
+/// one-sample image whose only filter is `/JBIG2Decode` (its stream is checked further by
+/// [`jbig2_unsupported`]).
+#[allow(clippy::too_many_arguments)]
 pub fn unsupported_pixel_format_with_mask(
     doc: &Document,
     d: &Dictionary,
@@ -94,6 +98,7 @@ pub fn unsupported_pixel_format_with_mask(
     bits: u8,
     cs: Option<&ColorSpaceInfo>,
     mask_follows_ink: bool,
+    jbig2: bool,
 ) -> Option<String> {
     if d.get(b"SMask").ok().map(|o| deref(doc, o)).is_some_and(|o| !matches!(o, Object::Null))
         || int_of(doc, d, b"SMaskInData").unwrap_or(0) != 0
@@ -117,6 +122,10 @@ pub fn unsupported_pixel_format_with_mask(
         return Some("1-bit multi-channel".into());
     }
     let f = filters(doc, d);
+    if jbig2 && bitmap && bits == 1 && f.len() == 1 && f[0] == "JBIG2Decode" {
+        // one sample per pixel: a stencil, or a one-component / palette image (checked above)
+        return None;
+    }
     for x in &f {
         match x.as_str() {
             "JBIG2Decode" => return Some("JBIG2Decode".into()),
@@ -171,7 +180,7 @@ pub fn unsupported_pixel_format_with_mask(
 /// same pixels as the mask. Any other mask (another size, soft edges, other shapes) is not
 /// (`Ok(None)`). An image or mask whose pixels cannot be read is an error, never taken for an
 /// independent mask: damaged data stops the job like any damaged image.
-pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceInfo>) -> Result<Option<Stream>, ExtractError> {
+pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceInfo>, jbig2: bool) -> Result<Option<Stream>, ExtractError> {
     let d = &image.dict;
     let int = |d: &Dictionary, k: &[u8]| d.get(k).ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok());
     if matches!(d.get(b"ImageMask").ok().map(|o| deref(doc, o)).and_then(|o| o.as_bool().ok()), Some(true)) || int(d, b"BitsPerComponent") != Some(1) {
@@ -189,7 +198,11 @@ pub fn mask_follows_ink(doc: &Document, image: &Stream, cs: Option<&ColorSpaceIn
     if !is_mask || int(md, b"Width") != int(d, b"Width") || int(md, b"Height") != int(d, b"Height") {
         return Ok(None);
     }
-    if unsupported_pixel_format(doc, md, true, true, 1, None).is_some() || unsupported_pixel_format(doc, d, true, false, 1, cs).is_some_and(|u| u != "Mask") {
+    if unsupported_pixel_format_with_mask(doc, md, true, true, 1, None, false, jbig2).is_some()
+        || unsupported_pixel_format_with_mask(doc, d, true, false, 1, cs, false, jbig2).is_some_and(|u| u != "Mask")
+        || jbig2_unsupported(doc, image).is_some()
+        || jbig2_unsupported(doc, mask).is_some()
+    {
         return Ok(None);
     }
     let img = match bitmap(doc, image, cs, false) {
@@ -320,10 +333,14 @@ fn dimension(doc: &Document, d: &Dictionary, key: &[u8]) -> Result<u32, ExtractE
 
 /// The image samples, decoded. Only the bytes of `width × height` samples of `bits` bits are
 /// kept (what follows the last row is never read), so a Flate stream never expands further.
-fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32, bits: u32) -> Result<Vec<u8>, ExtractError> {
+fn decoded_samples(doc: &Document, stream: &Stream, width: u32, height: u32, bits: u32, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ExtractError> {
     let need = sample_bytes(width, height, bits)?;
     let d = &stream.dict;
     let f = filters(doc, d);
+    // reached only for images the scan accepted (setting on, see `unsupported_pixel_format_with_mask`)
+    if bits == 1 && f.len() == 1 && f[0] == "JBIG2Decode" {
+        return super::jbig2::decode(doc, stream, width, height, cancel);
+    }
     if let Some(bad) = f.iter().find(|x| matches!(x.as_str(), "JBIG2Decode" | "JPXDecode" | "DCTDecode" | "DCT" | "Crypt")) {
         return Err(ExtractError::Unsupported(bad.clone()));
     }
@@ -400,15 +417,34 @@ fn is_tint_space(cs: &ColorSpaceInfo) -> bool {
     cs.indexed.is_none() && cs.components == 1 && (cs.name.starts_with("Separation") || cs.name == "DeviceN")
 }
 
+/// JBIG2 stream checks the scan makes before accepting a `/JBIG2Decode` image (setting on): the
+/// segment headers ([`super::jbig2::precheck`]: page exactly `/Width × /Height`, one plain page)
+/// and a readable `/JBIG2Globals`. `None` for any other image.
+pub fn jbig2_unsupported(doc: &Document, stream: &Stream) -> Option<String> {
+    let f = filters(doc, &stream.dict);
+    if !(f.len() == 1 && f[0] == "JBIG2Decode") {
+        return None;
+    }
+    let w = dimension(doc, &stream.dict, b"Width").unwrap_or(0);
+    let h = dimension(doc, &stream.dict, b"Height").unwrap_or(0);
+    super::jbig2::precheck(&stream.content, w, h).err().or_else(|| super::jbig2::globals_readable(doc, stream).err())
+}
+
 /// A 1-bit image ready for the resampler (photometric = which bit is ink).
 pub fn bitmap(doc: &Document, stream: &Stream, cs: Option<&ColorSpaceInfo>, is_stencil: bool) -> Result<Bitmap, ExtractError> {
+    bitmap_with(doc, stream, cs, is_stencil, None)
+}
+
+/// [`bitmap`] whose decoding stops when `cancel` is raised (JBIG2: the error is then
+/// `Unsupported("cancelled")`, the caller checks its flag).
+pub fn bitmap_with(doc: &Document, stream: &Stream, cs: Option<&ColorSpaceInfo>, is_stencil: bool, cancel: Option<&AtomicBool>) -> Result<Bitmap, ExtractError> {
     let d = &stream.dict;
     let width = dimension(doc, d, b"Width")?;
     let height = dimension(doc, d, b"Height")?;
     if width == 0 || height == 0 {
         return Err(ExtractError::Damaged("image without size".into()));
     }
-    let mut data = decoded_samples(doc, stream, width, height, 1)?;
+    let mut data = decoded_samples(doc, stream, width, height, 1, cancel)?;
     let need = Bitmap::bytes_per_row(width)
         .checked_mul(height as usize)
         .ok_or_else(|| ExtractError::Damaged("image dimensions overflow".into()))?;
@@ -449,7 +485,7 @@ pub fn gray8_with_cs(
     if !colorspace::safe_for_device_gray(cs.as_ref(), false) {
         return Err(ExtractError::Unsupported("grayscale in a non-gray color space".into()));
     }
-    let mut px = decoded_samples(doc, stream, width, height, 8)?;
+    let mut px = decoded_samples(doc, stream, width, height, 8, None)?;
     let need = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| ExtractError::Damaged("grayscale dimensions overflow".into()))?;
@@ -471,9 +507,10 @@ pub fn verify_image_stream(
     is_stencil: bool,
     resolved_cs: Option<&ColorSpaceInfo>,
     resources: Option<&Dictionary>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), ExtractError> {
     if is_bitmap {
-        bitmap(doc, stream, resolved_cs, is_stencil).map(|_| ())
+        bitmap_with(doc, stream, resolved_cs, is_stencil, cancel).map(|_| ())
     } else {
         gray8_with_cs(doc, stream, resolved_cs, resources).map(|_| ())
     }
@@ -773,10 +810,10 @@ mod tests {
             b"not zlib at all".to_vec(),
         ));
         let image = Stream::new(dictionary! { "Width" => 8, "Height" => 2, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Mask" => mask }, vec![0x0F, 0xF0]);
-        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray"))), Err(ExtractError::Damaged(_))));
+        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray")), false), Err(ExtractError::Damaged(_))));
         // the same mask, readable and equal to the ink: follows it
         let good = doc.add_object(Stream::new(dictionary! { "Width" => 8, "Height" => 2, "ImageMask" => true }, vec![0x0F, 0xF0]));
         let image = Stream::new(dictionary! { "Width" => 8, "Height" => 2, "BitsPerComponent" => 1, "ColorSpace" => "DeviceGray", "Mask" => good }, vec![0x0F, 0xF0]);
-        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray"))), Ok(Some(_))));
+        assert!(matches!(mask_follows_ink(&doc, &image, Some(&cs("DeviceGray")), false), Ok(Some(_))));
     }
 }

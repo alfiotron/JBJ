@@ -182,6 +182,7 @@ Non compaiono nella barra laterale: si aprono con **Impostazioni** (`⌘,` / `Ct
 | **Pixel di bordo da mantenere** | Impostazioni › Neri pieni | `3` pixel | `0` – `100` pixel | Margine pieno lasciato dal retino blue noise attorno a contorni e testi |
 | **Area minima del nero pieno** | Impostazioni › Neri pieni | `1200` pixel | `0` – `10 000 000` pixel | Dimensione minima di una campitura da bucare con il retino |
 | **Soglia del nero pieno** | Impostazioni › Neri pieni | `20` | `0` – `255` | Soglia per considerare pieno un pixel nero (lasciare `20`) |
+| **JBIG2** | Impostazioni › Avanzate | Disattivo | Attivo / Disattivo | Elabora anche le immagini `JBIG2` compresse senza perdita (altrimenti la loro pagina resta intatta) |
 
 ### Preferenze dell’app
 
@@ -494,6 +495,12 @@ Apri **Impostazioni** (`⌘,` / `Ctrl+,`) e seleziona la scheda **Avanzate**:
 - **Verifica conformità — Controlla pagine e immagini prima di salvare** (`conformanceCheck`):
   - **Valore predefinito**: **Disattivo**.
   - È lo stesso interruttore della sezione *Conformità* nella barra laterale (i due controlli restano sincronizzati). Per la descrizione completa dei due controlli eseguiti prima del salvataggio, consulta [Conformità](#37-conformità).
+- **JBIG2 — Elabora le immagini JBIG2 compresse senza perdita** (`jbig2`):
+  - **Valore predefinito**: **Disattivo**. Le pagine che contengono un’immagine `JBIG2` restano **intatte al byte** e vengono segnalate, come per gli altri formati non supportati.
+  - **Quando è attivo**: JBJ decodifica le immagini `JBIG2` **compresse senza perdita** (codificate pixel per pixel, in “regioni generiche”), le ricampiona e le tratta come le altre immagini al tratto, poi le riscrive in `CCITT G4` o `Flate`, mai in `JBIG2`. Il file elaborato può essere **più pesante** dell’originale.
+  - **Le immagini `JBIG2` a simboli o a retino restano sempre intatte**, anche con l’opzione attiva, e sono segnalate come *JBIG2 a simboli* o *JBIG2 a retino, probabile compressione con perdita* (e *JBIG2 con rifinitura*). Sono le codifiche con cui il `JBIG2` comprime *con perdita*: l’encoder raggruppa le forme “abbastanza simili” (lettere, ma anche i punti di un retino) e le ridisegna tutte uguali. I punti sostituiti perdono la posizione esatta che la loro forma portava, e un retino può uscire con bande o un tono diverso già nell’immagine sorgente. Nessun ricampionamento può toglierli, quindi far coincidere la risoluzione con la stampante non avrebbe senso.
+  - JBJ lascia intatta la pagina anche quando l’immagine `JBIG2` non è a 1 bit con un solo canale, ha altri filtri oltre a `JBIG2Decode`, dichiara al suo interno una dimensione diversa da quella del PDF, è a strisce di altezza sconosciuta o è troncata. Se invece i dati di un’immagine da elaborare risultano danneggiati, JBJ si ferma senza salvare, come per ogni immagine danneggiata: spegni l’opzione per lasciare intatte quelle pagine.
+  - Con **Verifica conformità** attiva, la pagina originale viene resa da un decodificatore `JBIG2` diverso da quello usato per l’elaborazione: in casi rari la verifica può segnalare una differenza che dipende dal decodificatore e non da JBJ.
 - **Debug — Conserva la cartella di lavoro e il diario dettagliato** (`debug`):
   - **Valore predefinito**: **Disattivo**.
   - **Quando è disattivo**: JBJ lavora interamente in memoria senza creare cartelle temporanee su disco, e scrive nel file di log solo le righe sintetiche di avvio e fine lavoro.
@@ -604,9 +611,9 @@ Nella tabella **Stampanti** (*Impostazioni › Stampanti*):
 ## 5. Formati supportati, limiti noti e file di configurazione
 
 - **Immagini al tratto in tinta piatta (`Separation`, `DeviceN` a un colorante)**: il valore 1 è la tinta piena e 0 la carta, come prevede lo standard PDF; JBJ le ricampiona rispettando questa regola, quindi bordi e angoli delle immagini ruotate restano carta e non si riempiono di tinta.
-- **Compressioni supportate per immagini al tratto (1 bit)**: `FlateDecode` (ZIP), `LZWDecode`, dati non compressi, `CCITTFaxDecode` Group 4 (`K < 0`) e Group 3 1-D (`K = 0`). Il Group 3 è letto con o senza i codici di fine riga (i PDF di solito non li hanno) e anche con le righe allineate al byte (`EncodedByteAlign`).
+- **Compressioni supportate per immagini al tratto (1 bit)**: `FlateDecode` (ZIP), `LZWDecode`, dati non compressi, `CCITTFaxDecode` Group 4 (`K < 0`) e Group 3 1-D (`K = 0`), e `JBIG2Decode` senza perdita con l’opzione **JBIG2** attiva (vedi [Impostazioni Avanzate](#36-impostazioni-avanzate)). Il Group 3 è letto con o senza i codici di fine riga (i PDF di solito non li hanno) e anche con le righe allineate al byte (`EncodedByteAlign`).
 - **Compressioni e formati non supportati**:
-  - **Formati a 1 bit non supportati o trasformazioni con *shear* — pagina lasciata intatta al byte**: `JBIG2Decode`, `JPXDecode`, `DCTDecode` su immagini a 1 bit, stream CCITT con `K > 0`, Group 4 con `EncodedByteAlign true` o concatenati ad altri filtri, immagini a 1 bit con maschere di trasparenza (`/SMask`) o con maschere esplicite (`/Mask`) diverse dall’immagine (vedi sotto), immagini con 1 bit per componente in spazi colore a più canali (`DeviceRGB`, `DeviceCMYK`, `DeviceN`…, cioè più bit per pixel: le immagini a 1 bit con tavolozza `Indexed` restano supportate), nonché immagini trasformate con **inclinazione/deformazione non ortogonale (*shear*)**. Quando una pagina contiene almeno una di queste condizioni su un’immagine a 1 bit, per sicurezza JBJ lascia **l’intera pagina intatta al byte** (contenuti, risorse, Form e XObject condivisi inclusi, clonando automaticamente gli oggetti condivisi modificati dalle altre pagine) e avvisa espressamente sul numero di pagina sia in *Cosa farà JBJ* sia nel riepilogo finale.
+  - **Formati a 1 bit non supportati o trasformazioni con *shear* — pagina lasciata intatta al byte**: `JBIG2Decode` (con l’opzione **JBIG2** spenta, a simboli o a retino, o non elaborabile), `JPXDecode`, `DCTDecode` su immagini a 1 bit, stream CCITT con `K > 0`, Group 4 con `EncodedByteAlign true` o concatenati ad altri filtri, immagini a 1 bit con maschere di trasparenza (`/SMask`) o con maschere esplicite (`/Mask`) diverse dall’immagine (vedi sotto), immagini con 1 bit per componente in spazi colore a più canali (`DeviceRGB`, `DeviceCMYK`, `DeviceN`…, cioè più bit per pixel: le immagini a 1 bit con tavolozza `Indexed` restano supportate), nonché immagini trasformate con **inclinazione/deformazione non ortogonale (*shear*)**. Quando una pagina contiene almeno una di queste condizioni su un’immagine a 1 bit, per sicurezza JBJ lascia **l’intera pagina intatta al byte** (contenuti, risorse, Form e XObject condivisi inclusi, clonando automaticamente gli oggetti condivisi modificati dalle altre pagine) e avvisa espressamente sul numero di pagina sia in *Cosa farà JBJ* sia nel riepilogo finale.
   - **Bitmap con il bianco trasparente — supportate**: molti programmi d’impaginazione esportano le bitmap al tratto come immagine a 1 bit più una maschera esplicita (`/Mask`) con gli stessi pixel: il nero è opaco, il bianco lascia vedere quello che c’è sotto. Quando la maschera coincide pixel per pixel con l’inchiostro dell’immagine, JBJ elabora l’immagine come le altre (ricampionamento, *Retino blue noise*, *Inchiostro K*, *Converti in DeviceGray*) e ricostruisce la maschera dai nuovi pixel, così il bianco resta trasparente (anche nei fori del retino). Una maschera di dimensioni o forma diverse dall’immagine resta non supportata e la pagina viene lasciata intatta.
   - **Immagini in linea (`BI … EI`)**: eventuali bitmap incorporate come immagini in linea nello stream della pagina vengono sempre preservate byte per byte; JBJ le segnala in *Cosa farà JBJ* e nel riepilogo finale così l’operatore sa che non sono state ricampionate.
   - **Motivi a tassello (*TilingPattern*)**: JBJ esplora anche i motivi *TilingPattern* (`PatternType 1`, sia colorati sia *stencil* non colorati), ricampiona le eventuali bitmap al tratto (e in scala di grigi al tratto, nei motivi colorati) e ne clona automaticamente il flusso quando il motivo è condiviso con pagine o contesti intatti; nei motivi non colorati (`PaintType 2`), per conformità allo standard PDF, non inserisce operatori colore ma applica il ricampionamento e gli eventuali fori del *Retino blue noise*.
@@ -694,7 +701,7 @@ Quando scegli la cartella principale di un Hot Folder, JBJ crea al suo interno c
 
 Il PDF è stato elaborato, ma va guardato prima di stamparlo. Il file `.log` accanto elenca che cosa controllare:
 
-- pagine lasciate intatte perché contengono un formato a 1 bit non supportato (per esempio `JBIG2`);
+- pagine lasciate intatte perché contengono un formato a 1 bit non supportato (per esempio `JBIG2` con l’opzione **JBIG2** spenta);
 - pagine il cui contenuto non si legge, lasciate intatte;
 - immagini lasciate com’erano;
 - immagini in linea;
@@ -773,6 +780,8 @@ Le opzioni dell’Hot Folder selezionato sono nell’area principale, sotto il r
 - **Cartella** e **Cambia cartella…**: la cartella principale che contiene `IN`, `OUT`, `DONE`, `WARNING` ed `ERROR`;
 - **Prefisso file** (facoltativo): se lo scrivi, JBJ lo aggiunge davanti al nome dei PDF in `OUT` e in `WARNING`. Vuoto significa stesso nome dell’originale;
 - **Stampante**.
+
+Nel gruppo **Avanzate** trovi **JBIG2** e **Debug**, come in Impostazioni › Avanzate.
 
 L’interruttore **Attivo**, in alto accanto al nome, resta spento finché non scegli una cartella.
 

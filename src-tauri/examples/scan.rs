@@ -24,6 +24,7 @@ fn main() {
         lighten_solid_blacks: false,
         rewrite_black: false,
         device_gray: false,
+        jbig2: args.iter().any(|a| a == "--jbig2"),
     };
 
     let t0 = std::time::Instant::now();

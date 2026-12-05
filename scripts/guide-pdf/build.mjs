@@ -108,7 +108,10 @@ function build(lang, pages) {
     return `<figure${f.width ? ` style="width:${f.width}%"` : ""}><img src="../../../docs/guida/img/${lang}/${f.img}" alt=""><figcaption><b>${L.figure} ${figureNo}.</b> ${esc(f[lang])}</figcaption></figure>`;
   };
   const figure = (f) => html(figureHtml(f));
+  // the last output item, when it is a heading with nothing after it yet (to stack headings)
+  let lastHeading = null;
   for (const t of body) {
+    if (t.type === "space") continue;
     if (t.type === "heading") {
       headingNo += 1;
       const text = plain(t.text);
@@ -119,11 +122,24 @@ function build(lang, pages) {
       if (t.depth <= 3) headings.push({ level: t.depth - 1, title: text, id });
       const h = `<h${t.depth} id="${id}">${marked.parseInline(t.text, { async: false })}</h${t.depth}>`;
       const figs = FIGURES.filter((f) => f.heading && f.heading === itTitles[headingNo] && !placed.has(f));
+      // headings in a row (3.7 then its first subsection) never part: the earlier ones join this one
+      let before = "";
+      if (lastHeading && out[out.length - 1] === lastHeading) {
+        before = lastHeading.heads;
+        out.pop();
+      }
       // a heading followed by a screenshot moves with its first figure (a figure never splits)
-      if (figs.length) html(`<div class="keep">${h}${figureHtml(figs[0])}</div>${figs.slice(1).map(figureHtml).join("")}`);
-      else html(h);
+      if (figs.length) {
+        html(`<div class="keep">${before}${h}${figureHtml(figs[0])}</div>${figs.slice(1).map(figureHtml).join("")}`);
+        lastHeading = null;
+      } else {
+        const heads = before + h;
+        html(before ? `<div class="stack">${heads}</div>` : h);
+        lastHeading = Object.assign(out[out.length - 1], { heads });
+      }
       continue;
     }
+    lastHeading = null;
     if (t.type === "table") { html(tableHtml(t)); continue; }
     out.push(t);
     if (t.type === "paragraph") FIGURES.filter((f) => f.para && t.text.startsWith(f.para[lang]) && !placed.has(f)).forEach(figure);
@@ -192,6 +208,8 @@ function build(lang, pages) {
   .tbl code { white-space: normal; overflow-wrap: anywhere; }
   figure { margin: 12pt auto 14pt; break-inside: avoid; text-align: center; }
   .keep { break-inside: avoid; }
+  .stack { break-inside: avoid; }
+  .stack > :not(:last-child)::after { display: none; }
   .keep h3::after, .keep h4::after, .keep h5::after { display: none; }
   figure img { width: 100%; border-radius: 7pt; border: 0.6pt solid #d2d2d7; box-shadow: 0 2pt 8pt rgba(0,0,0,.10); }
   figcaption { font-size: 8.4pt; color: #6e6e73; margin-top: 6pt; text-align: center; }

@@ -521,6 +521,7 @@ pub fn audit_saved_file(
         lighten_solid_blacks: false,
         rewrite_black: false,
         device_gray: false,
+        jbig2: false,
     };
     let saved = scan::scan_cancellable(&doc, &opts, cancel, |_, _| {}).map_err(|e| match e {
         scan::ScanError::Cancelled => AuditError::Cancelled,

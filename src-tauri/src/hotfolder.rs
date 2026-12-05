@@ -733,9 +733,9 @@ fn warning_lines(en: bool, s: &Summary) -> Vec<String> {
     let mut v = Vec::new();
     for p in &s.untouched_pages {
         v.push(if en {
-            format!("Page {p}: a 1-bit image in an unsupported format (e.g. JBIG2): the whole page was left as it was.")
+            format!("Page {p}: a 1-bit image in an unsupported format (e.g. JBIG2 with the JBIG2 option off): the whole page was left as it was.")
         } else {
-            format!("Pagina {p}: un'immagine 1-bit in un formato non supportato (es. JBIG2): la pagina è stata lasciata com'era.")
+            format!("Pagina {p}: un'immagine 1-bit in un formato non supportato (es. JBIG2 con l'opzione JBIG2 spenta): la pagina è stata lasciata com'era.")
         });
     }
     for p in &s.unreadable_pages {

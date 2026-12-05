@@ -6,7 +6,7 @@ use jbj_lib::pdf::scan::{load, scan, ScanOptions};
 
 fn main() {
     let path = std::env::args().nth(1).unwrap();
-    let opts = ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: false, remove_outside_trim: false, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false };
+    let opts = ScanOptions { res_x: 1200.0, res_y: 1200.0, enable_resize: false, remove_outside_trim: false, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false, jbig2: false };
     let r = scan(&load(std::path::Path::new(&path)).unwrap(), &opts, |_, _| {}).unwrap();
     let (mut black, mut white, mut other) = (0, 0, 0);
     let mut white_pages = Vec::new();

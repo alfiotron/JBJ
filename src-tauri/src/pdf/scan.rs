@@ -35,6 +35,8 @@ pub struct ScanOptions {
     /// "Inchiostro K": black of masks / indexed / DeviceGray rewritten below 100 %.
     pub rewrite_black: bool,
     pub device_gray: bool,
+    /// Read JBIG2 images (setting "jbig2", off by default): otherwise their page is left intact.
+    pub jbig2: bool,
 }
 
 impl ScanOptions {
@@ -49,6 +51,7 @@ impl ScanOptions {
             lighten_solid_blacks: s.lighten_solid_blacks && s.black_coverage < 1.0,
             rewrite_black: s.rewrites_black(),
             device_gray: s.device_gray,
+            jbig2: s.jbig2,
         }
     }
 }
@@ -1549,7 +1552,7 @@ impl<'a> PageWalker<'a> {
         // structural audit's walk of the saved file)
         let may_process = opts.enable_resize || opts.lighten_solid_blacks || opts.rewrite_black || opts.device_gray;
         let mask_follows_ink = if any_mask && bitmap && !should_remove && may_process {
-            match super::extract::mask_follows_ink(doc, stream, cs.as_ref()) {
+            match super::extract::mask_follows_ink(doc, stream, cs.as_ref(), opts.jbig2) {
                 Ok(m) => m.is_some(),
                 Err(super::extract::ExtractError::Unsupported(_)) => false,
                 Err(e) => return Err(format!("image /{local}: {e}")),
@@ -1589,7 +1592,8 @@ impl<'a> PageWalker<'a> {
         } else if ctm.has_shear() {
             Some("shear".into())
         } else {
-            super::extract::unsupported_pixel_format_with_mask(doc, dict, bitmap, is_stencil, bits, cs.as_ref(), mask_follows_ink)
+            super::extract::unsupported_pixel_format_with_mask(doc, dict, bitmap, is_stencil, bits, cs.as_ref(), mask_follows_ink, opts.jbig2)
+                .or_else(|| if opts.jbig2 { super::extract::jbig2_unsupported(doc, stream) } else { None })
         };
         if !bitmap && !should_remove && unsupported.is_none() {
             match super::extract::is_grayscale_line_art(doc, stream, cs.as_ref(), Some(res)) {
@@ -1789,6 +1793,7 @@ mod tests {
             lighten_solid_blacks: false,
             rewrite_black: false,
             device_gray: false,
+            jbig2: false,
         }
     }
 

@@ -38,6 +38,8 @@ export interface Settings {
   rewriteBlack: boolean;
   deviceGray: boolean;
   conformanceCheck: boolean;
+  /** Read JBIG2 images (off by default): otherwise their pages are left intact. */
+  jbig2: boolean;
   debug: boolean;
   hotFolders: HotFolder[];
 }
@@ -72,6 +74,7 @@ export interface HotFolder {
   rewriteBlack: boolean;
   deviceGray: boolean;
   conformanceCheck: boolean;
+  jbig2: boolean;
   debug: boolean;
 }
 
@@ -110,6 +113,7 @@ export function newHotFolderFromSettings(s: Settings): HotFolder {
     rewriteBlack: s.rewriteBlack,
     deviceGray: s.deviceGray,
     conformanceCheck: s.conformanceCheck,
+    jbig2: s.jbig2,
     debug: s.debug,
   };
 }
@@ -154,6 +158,7 @@ const DEFAULTS: Settings = {
   rewriteBlack: false,
   deviceGray: false,
   conformanceCheck: false,
+  jbig2: false,
   debug: false,
   hotFolders: [],
 };

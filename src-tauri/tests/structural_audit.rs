@@ -29,6 +29,7 @@ fn opts() -> ScanOptions {
         lighten_solid_blacks: false,
         rewrite_black: false,
         device_gray: false,
+        jbig2: false,
     }
 }
 

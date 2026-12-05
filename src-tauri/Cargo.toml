@@ -1,6 +1,6 @@
 [package]
 name = "jbj"
-version = "0.7.1"
+version = "0.9.0"
 description = "JBJ — PDF bitmap resampler"
 edition = "2021"
 rust-version = "1.92"
@@ -24,6 +24,11 @@ rayon = "1.12"
 fax = "0.3"
 flate2 = "1"
 hayro = { version = "0.9", features = ["embed-fonts"] }
+# JBIG2 images (setting "jbig2", off by default): upstream main of hayro-jbig2, pinned. The
+# released 0.4.0 (used by hayro for the conformance check) hangs on some malformed streams and
+# has no memory limit or cancellation; main fixes both (spike of 2026-12-03). Move to the next
+# crates.io release when it is out.
+hayro-jbig2 = { git = "https://github.com/LaurenzV/hayro", rev = "9576a7b6ff70a1ef46e89d841c0683893d9db2fa", default-features = false, features = ["std", "simd"] }
 # licence files: verification only (signing lives in tools/jbj-license)
 jbj-licence = { path = "../crates/jbj-licence" }
 
@@ -48,6 +53,10 @@ ed25519-dalek = "2"
 # The image engine is heavy: optimise it also in development builds (npm start).
 [profile.dev]
 opt-level = 1
+
+# an integer overflow in the JBIG2 decoder must be an error (caught), never wrong pixels
+[profile.release.package.hayro-jbig2]
+overflow-checks = true
 
 [profile.dev.package."*"]
 opt-level = 3

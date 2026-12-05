@@ -684,7 +684,9 @@ export function initHotFolders(hooks: ViewHooks) {
       number("solidBlackThreshold", "bl.threshold", 'min="0" max="255" step="1"', 'data-kind="int" data-needs="lightenSolidBlacks"'));
     append("side.pageCheck");
     options.insertAdjacentHTML("beforeend", `<h3 class="sec" data-i18n="pane.advanced"></h3>
-      <div class="group"><label class="row"><span><span data-i18n="adv.debug"></span><span class="sub" data-i18n="hot.debug.sub"></span></span>
+      <div class="group"><label class="row"><span><span data-i18n="adv.jbig2"></span><span class="sub" data-i18n="hot.jbig2.sub"></span></span>
+      <input class="switch" type="checkbox" data-key="jbig2" data-kind="bool"></label>
+      <label class="row"><span><span data-i18n="adv.debug"></span><span class="sub" data-i18n="hot.debug.sub"></span></span>
       <input class="switch" type="checkbox" data-key="debug" data-kind="bool"></label></div>`);
     applyI18n(options);
     tidyLabels();

@@ -181,6 +181,7 @@ They do not appear in the sidebar: open them with **Settings** (`⌘,` / `Ctrl+,
 | **Edge pixels to keep** | Settings › Solid blacks | `3` pixels | `0` – `100` pixels | Solid margin left by the blue-noise screen around outlines and text |
 | **Minimum solid-black area** | Settings › Solid blacks | `1200` pixels | `0` – `10,000,000` pixels | Minimum size of a solid area to be pierced by the screen |
 | **Solid-black threshold** | Settings › Solid blacks | `20` | `0` – `255` | Threshold for treating a black pixel as solid (leave at `20`) |
+| **JBIG2** | Settings › Advanced | Off | On / Off | Also processes losslessly compressed `JBIG2` images (otherwise their page stays intact) |
 
 ### App preferences
 
@@ -491,6 +492,12 @@ Open **Settings** (`⌘,` / `Ctrl+,`) and select the **Advanced** pane:
 - **Conformance check — Verify pages and images before saving** (`conformanceCheck`):
   - **Default value**: **Off**.
   - It is the same switch as the one in the *Conformance* section of the sidebar (the two controls stay in sync). For the full description of the two checks run before saving, see [Conformance](#37-conformance).
+- **JBIG2 — Process losslessly compressed JBIG2 images** (`jbig2`):
+  - **Default value**: **Off**. Pages that contain a `JBIG2` image are left **byte-for-byte untouched** and reported, as for the other unsupported formats.
+  - **When it is on**: JBJ decodes **losslessly compressed** `JBIG2` images (coded pixel by pixel, in “generic regions”), resamples them and treats them like the other line-art images, then writes them back as `CCITT G4` or `Flate`, never as `JBIG2`. The processed file may be **larger** than the original.
+  - **`JBIG2` images with symbol or halftone coding always stay untouched**, even with the option on, and are reported as *JBIG2 with symbol coding* or *JBIG2 with halftone coding, probably lossy* (and *JBIG2 with refinement*). These are the codings `JBIG2` uses to compress *with loss*: the encoder groups shapes that are “similar enough” (letters, but also the dots of a screentone) and redraws them all the same. The substituted dots lose the exact position their shape carried, and a screentone can come out with banding or a different tone already in the source image. No resampling can remove them, so matching the printer's resolution would be pointless.
+  - JBJ also leaves the page untouched when the `JBIG2` image is not 1-bit with a single channel, has other filters besides `JBIG2Decode`, declares inside itself a size different from the PDF's, is striped with an unknown height or is truncated. If instead the data of an image to be processed turns out to be damaged, JBJ stops without saving, as for any damaged image: switch the option off to leave those pages untouched.
+  - With **Conformance check** on, the original page is rendered by a different `JBIG2` decoder from the one used for processing: in rare cases the check may report a difference that comes from the decoder and not from JBJ.
 - **Debug — Keep the work folder and the detailed log** (`debug`):
   - **Default value**: **Off**.
   - **When it is off**: JBJ works entirely in memory without creating temporary folders on disk, and writes to the log file only the short lines for the start and end of the job.
@@ -600,9 +607,9 @@ In the **Printers** table (*Settings › Printers*):
 ## 5. Supported formats, known limits and configuration files
 
 - **Line-art images in a spot colour (`Separation`, single-colorant `DeviceN`)**: the value 1 is the full tint and 0 is the paper, as the PDF standard requires; JBJ resamples them following this rule, so the edges and corners of rotated images stay paper and do not fill with ink.
-- **Supported compressions for line-art (1-bit) images**: `FlateDecode` (ZIP), `LZWDecode`, uncompressed data, `CCITTFaxDecode` Group 4 (`K < 0`) and Group 3 1-D (`K = 0`). Group 3 is read with or without end-of-line codes (PDFs usually do not have them) and also with byte-aligned rows (`EncodedByteAlign`).
+- **Supported compressions for line-art (1-bit) images**: `FlateDecode` (ZIP), `LZWDecode`, uncompressed data, `CCITTFaxDecode` Group 4 (`K < 0`) and Group 3 1-D (`K = 0`), and lossless `JBIG2Decode` with the **JBIG2** option on (see [Advanced settings](#36-advanced-settings)). Group 3 is read with or without end-of-line codes (PDFs usually do not have them) and also with byte-aligned rows (`EncodedByteAlign`).
 - **Unsupported compressions and formats**:
-  - **Unsupported 1-bit formats or transformations with *shear* — page left byte-for-byte untouched**: `JBIG2Decode`, `JPXDecode`, `DCTDecode` on 1-bit images, CCITT streams with `K > 0`, Group 4 with `EncodedByteAlign true` or chained with other filters, 1-bit images with transparency masks (`/SMask`) or with explicit masks (`/Mask`) that differ from the image (see below), images with 1 bit per component in multi-channel colour spaces (`DeviceRGB`, `DeviceCMYK`, `DeviceN`…, that is, more bits per pixel: 1-bit images with an `Indexed` palette are still supported), as well as images transformed with **non-orthogonal skew/distortion (*shear*)**. When a page has at least one of these conditions on a 1-bit image, JBJ plays it safe and leaves **the whole page byte-for-byte untouched** (contents, resources, shared Forms and XObjects included, automatically cloning shared objects modified by other pages) and gives an explicit warning with the page number both in *What JBJ will do* and in the final summary.
+  - **Unsupported 1-bit formats or transformations with *shear* — page left byte-for-byte untouched**: `JBIG2Decode` (with the **JBIG2** option off, with symbol or halftone coding, or not processable), `JPXDecode`, `DCTDecode` on 1-bit images, CCITT streams with `K > 0`, Group 4 with `EncodedByteAlign true` or chained with other filters, 1-bit images with transparency masks (`/SMask`) or with explicit masks (`/Mask`) that differ from the image (see below), images with 1 bit per component in multi-channel colour spaces (`DeviceRGB`, `DeviceCMYK`, `DeviceN`…, that is, more bits per pixel: 1-bit images with an `Indexed` palette are still supported), as well as images transformed with **non-orthogonal skew/distortion (*shear*)**. When a page has at least one of these conditions on a 1-bit image, JBJ plays it safe and leaves **the whole page byte-for-byte untouched** (contents, resources, shared Forms and XObjects included, automatically cloning shared objects modified by other pages) and gives an explicit warning with the page number both in *What JBJ will do* and in the final summary.
   - **Bitmaps with transparent white — supported**: many layout programs export line-art bitmaps as a 1-bit image plus an explicit mask (`/Mask`) with the same pixels: black is opaque, white lets whatever is underneath show through. When the mask matches the image's ink pixel for pixel, JBJ processes the image like the others (resampling, *Blue-noise screen*, *K ink*, *Convert to DeviceGray*) and rebuilds the mask from the new pixels, so white stays transparent (in the screen holes too). A mask whose size or shape differs from the image is still unsupported and the page is left untouched.
   - **Inline images (`BI … EI`)**: any bitmaps embedded as inline images in the page stream are always preserved byte for byte; JBJ reports them in *What JBJ will do* and in the final summary so the operator knows they were not resampled.
   - **Tiling patterns (*TilingPattern*)**: JBJ also explores *TilingPattern* patterns (`PatternType 1`, both coloured and uncoloured *stencil* ones), resamples any line-art bitmaps in them (and greyscale line art, in coloured patterns) and automatically clones their stream when the pattern is shared with untouched pages or contexts; in uncoloured patterns (`PaintType 2`), to comply with the PDF standard, it inserts no colour operators but applies the resampling and any *Blue-noise screen* holes.
@@ -689,7 +696,7 @@ When you choose the main folder of a Hot Folder, JBJ creates five subfolders ins
 
 The PDF has been processed, but it needs looking at before you print it. The `.log` file next to it lists what to check:
 
-- pages left untouched because they contain an unsupported 1-bit format (for example `JBIG2`);
+- pages left untouched because they contain an unsupported 1-bit format (for example `JBIG2` with the **JBIG2** option off);
 - pages whose content cannot be read, left untouched;
 - images left as they were;
 - inline images;
@@ -768,6 +775,8 @@ The options of the selected Hot Folder are in the main area, below the **Folders
 - **Folder** and **Change Folder…**: the main folder that contains `IN`, `OUT`, `DONE`, `WARNING` and `ERROR`;
 - **File prefix** (optional): if you type one, JBJ adds it in front of the name of the PDFs in `OUT` and in `WARNING`. Empty means the same name as the original;
 - **Printer**.
+
+In the **Advanced** group you find **JBIG2** and **Debug**, as in Settings › Advanced.
 
 The **On** switch, at the top next to the name, stays off until you choose a folder.
 

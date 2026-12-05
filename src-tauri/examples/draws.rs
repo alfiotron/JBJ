@@ -7,7 +7,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let page: u32 = args[1].parse().unwrap();
     let dpi: f64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(1200.0);
-    let opts = ScanOptions { res_x: dpi, res_y: dpi, enable_resize: true, remove_outside_trim: true, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false };
+    let opts = ScanOptions { res_x: dpi, res_y: dpi, enable_resize: true, remove_outside_trim: true, grayscale: false, lighten_solid_blacks: false, rewrite_black: false, device_gray: false, jbig2: false };
     let doc = load(std::path::Path::new(&args[0])).unwrap();
     let r = scan(&doc, &opts, |_, _| {}).unwrap();
     for d in r.draws.iter().filter(|d| d.page == page) {

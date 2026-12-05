@@ -8,6 +8,7 @@ pub mod conform;
 pub mod content;
 pub mod extract;
 pub mod geom;
+pub mod jbig2;
 pub mod original;
 pub mod scan;
 pub mod write;

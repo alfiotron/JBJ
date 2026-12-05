@@ -46,6 +46,17 @@ const SCAN_END = 20;
 /** Rows shown in the image details table. */
 const MAX_ROWS = 400;
 
+/** An unsupported format as the operator reads it (JBIG2 codings JBJ refuses, in the UI language). */
+const JBIG2_LABELS: Record<string, string> = {
+  "JBIG2 symbol coding (possibly lossy)": "fmt.jbig2Symbols",
+  "JBIG2 halftone coding (possibly lossy)": "fmt.jbig2Halftone",
+  "JBIG2 refinement": "fmt.jbig2Refinement",
+};
+function formatLabel(f: string): string {
+  const key = JBIG2_LABELS[f];
+  return key ? t(key) : f.replace("Decode", "");
+}
+
 function phasesFor(conformance: boolean): readonly Phase[] {
   return conformance ? VERIFY_PHASES : BASE_PHASES;
 }
@@ -660,7 +671,7 @@ function renderPlan() {
   const warnings: string[] = [];
   if (s.untouchedPages.length) {
     const pagesList = s.untouchedPages.slice(0, 20).map((p) => fmt(p)).join(", ") + (s.untouchedPages.length > 20 ? "…" : "");
-    const formats = s.untouchedFormats.map((f) => f.replace("Decode", "")).join(", ");
+    const formats = s.untouchedFormats.map(formatLabel).join(", ");
     warnings.push(t(s.untouchedPages.length === 1 ? "plan.untouched1" : "plan.untouched", { pages: pagesList, formats }));
   }
   if (s.unreadablePages.length) {
@@ -669,7 +680,7 @@ function renderPlan() {
   }
   const extraUnsupported = s.images.filter((i) => !i.pageUntouched && i.unsupported);
   if (extraUnsupported.length > 0) {
-    const formats = [...new Set(extraUnsupported.map((i) => i.unsupported!.replace("Decode", "")))].join(", ");
+    const formats = [...new Set(extraUnsupported.map((i) => formatLabel(i.unsupported!)))].join(", ");
     warnings.push(t("plan.unsupported", { n: fmt(extraUnsupported.length), formats }));
   }
   if (s.overprintSkippedDg > 0) {

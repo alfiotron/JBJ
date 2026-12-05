@@ -855,7 +855,7 @@ fn run_inner(job: JobInput, fault: Option<FaultAt>, cancel: &AtomicBool, log: &L
             .get_object(oid)
             .and_then(|o| o.as_stream())
             .map_err(|e| JobError::Failed("image", format!("page {page} image {name}: {e}")))?;
-        match extract::verify_image_stream(&doc, st, is_bitmap, is_stencil, resolved_cs.as_ref(), color_resources.as_ref()) {
+        match extract::verify_image_stream(&doc, st, is_bitmap, is_stencil, resolved_cs.as_ref(), color_resources.as_ref(), Some(cancel)) {
             Err(extract::ExtractError::Damaged(e)) => return Err(JobError::Failed("image", format!("page {page} image {name}: {e}"))),
             Err(e @ extract::ExtractError::TooLarge(_)) => return Err(JobError::Failed("tooLarge", format!("page {page} image {name}: {e}"))),
             _ => {}
@@ -2018,10 +2018,12 @@ fn process_image(
                 cs_fallback.as_ref()
             }
         };
-        let mut bm = extract::bitmap(doc, stream, cs, img.is_stencil).map_err(ext_err)?;
+        // a cancel during a JBIG2 decode comes back as an error: the flag decides first
+        let read = extract::bitmap_with(doc, stream, cs, img.is_stencil, Some(cancel));
         if cancel.load(Ordering::Relaxed) {
             return Err(ProcessImageError::Cancelled);
         }
+        let mut bm = read.map_err(ext_err)?;
         if let Some(dir) = debug_dir {
             write_debug_tiff(&bm, &dir.join(format!("{tag}_input.tiff")), log);
         }

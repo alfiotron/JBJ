@@ -113,6 +113,9 @@ pub struct Settings {
     /// and the processed pages with an independent rasterizer and refuse the output if
     /// texts / vector art changed or a resampled image moved.
     pub conformance_check: bool,
+    /// Read JBIG2 images (new, off by default, decision of 2026-12-04): resampled like any
+    /// bitmap and written back as G4 / Flate. Off = their pages are left byte-intact.
+    pub jbig2: bool,
 
     // ── Hot folders (new) ──
     /// Watched folders, each with its own options; processed one PDF at a time, first in first out.
@@ -158,6 +161,7 @@ pub struct HotFolder {
     pub rewrite_black: bool,
     pub device_gray: bool,
     pub conformance_check: bool,
+    pub jbig2: bool,
     pub debug: bool,
 }
 
@@ -199,6 +203,7 @@ impl HotFolder {
             rewrite_black: s.rewrite_black,
             device_gray: s.device_gray,
             conformance_check: s.conformance_check,
+            jbig2: s.jbig2,
             debug: s.debug,
         }
     }
@@ -228,6 +233,7 @@ impl HotFolder {
             rewrite_black: self.rewrite_black,
             device_gray: self.device_gray,
             conformance_check: self.conformance_check,
+            jbig2: self.jbig2,
             debug: self.debug,
             hot_folders: Vec::new(),
             ..Settings::default()
@@ -302,6 +308,7 @@ impl Default for Settings {
             device_gray: false,
             debug: false,
             conformance_check: false,
+            jbig2: false,
             hot_folders: Vec::new(),
         }
     }

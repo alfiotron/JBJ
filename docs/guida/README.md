@@ -16,8 +16,8 @@ di Windows e Linux (`installers.yml`) e installate con l'app come risorse (`bund
 
 Regole di impaginazione (WebKit ignora `break-inside` sulle righe di tabella e `break-after` sui
 titoli): le tabelle diventano righe a griglia che non si spezzano mai tra due pagine, ogni titolo
-porta con sé uno spazio riservato per il testo che lo segue e un titolo seguito da una figura va
-a pagina nuova insieme alla figura. `check-layout.swift` stampa l'ultima riga di ogni pagina:
+porta con sé uno spazio riservato per il testo che lo segue, più titoli di fila restano insieme e
+un titolo seguito da una figura va a pagina nuova insieme alla figura. `check-layout.swift` stampa l'ultima riga di ogni pagina:
 nessuna deve essere un titolo.
 
 Il generatore è `scripts/guide-pdf/build.mjs` (Markdown → HTML, posizione e didascalie delle
