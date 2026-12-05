@@ -2476,11 +2476,13 @@ mod tests {
 
     #[test]
     fn temp_file_appends_to_the_whole_name() {
-        let t = |p: &str| temp_path(Path::new(p)).to_string_lossy().into_owned();
-        assert_eq!(t("/out/Processed_Libro.pdf"), "/out/Processed_Libro.pdf.jbjtmp");
-        assert_eq!(t("/out/Libro.PDF"), "/out/Libro.PDF.jbjtmp");
-        assert_eq!(t("/out/Libro.v2"), "/out/Libro.v2.jbjtmp");
-        assert_eq!(t("/out/Libro"), "/out/Libro.jbjtmp");
+        // Compared as paths, not strings: on Windows the folder is joined with `\`.
+        let t = |p: &str| temp_path(Path::new(p));
+        let out = |name: &str| Path::new("/out").join(name);
+        assert_eq!(t("/out/Processed_Libro.pdf"), out("Processed_Libro.pdf.jbjtmp"));
+        assert_eq!(t("/out/Libro.PDF"), out("Libro.PDF.jbjtmp"));
+        assert_eq!(t("/out/Libro.v2"), out("Libro.v2.jbjtmp"));
+        assert_eq!(t("/out/Libro"), out("Libro.jbjtmp"));
         assert_ne!(t("/out/Libro.v2"), t("/out/Libro.pdf"), "outputs that differ by extension never share a temporary file");
     }
 
